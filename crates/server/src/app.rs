@@ -68,20 +68,30 @@ pub fn router(state: AppState) -> Router {
 
 // ---------------------------------------------------------------- token gate
 
-/// Query/cookie parameter holding the token.
-fn presented_token(req: &Request) -> Option<String> {
+/// Query/cookie parameters holding the token.
+fn presented_tokens(req: &Request) -> Vec<String> {
+    let mut candidates = Vec::new();
     if let Some(query) = req.uri().query() {
         for pair in query.split('&') {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
             if key == "token" && !value.is_empty() {
-                return Some(percent_decode(value));
+                candidates.push(percent_decode(value));
+                break;
             }
         }
     }
-    cookie_token(req.headers())
+    candidates.extend(cookie_tokens(req.headers()));
+    candidates
 }
 
-fn cookie_token(headers: &HeaderMap) -> Option<String> {
+/// Every value presented for [`COOKIE_NAME`], in header order, across all
+/// `Cookie` headers.
+///
+/// A browser sends one cookie *per matching `Path`* when duplicates exist, most
+/// specific path first — a stale `camelup_token` pinned to `/camelup` therefore
+/// arrives before the live `Path=/` one.
+fn cookie_tokens(headers: &HeaderMap) -> Vec<String> {
+    let mut values = Vec::new();
     for value in headers.get_all(header::COOKIE) {
         let Ok(raw) = value.to_str() else { continue };
         for pair in raw.split(';') {
@@ -90,11 +100,17 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
                 continue;
             };
             if name == COOKIE_NAME && !value.is_empty() {
-                return Some(value.to_string());
+                values.push(value.to_string());
             }
         }
     }
-    None
+    values
+}
+
+/// The candidate that authenticates, if any.
+fn authorized_candidate<'a>(token: &Token, candidates: &'a [String]) -> Option<&'a String> {
+    let first = candidates.first()?;
+    token.matches(first).then_some(first)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -219,11 +235,9 @@ fn redact_uri(req: &Request) -> String {
 }
 
 async fn auth(State(app): State<AppState>, req: Request, next: Next) -> Response {
-    let token = presented_token(&req);
-    let authorized = token
-        .as_deref()
-        .map(|candidate| app.token.matches(candidate))
-        .unwrap_or(false);
+    let candidates = presented_tokens(&req);
+    let accepted = authorized_candidate(&app.token, &candidates);
+    let authorized = accepted.is_some();
 
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -233,7 +247,11 @@ async fn auth(State(app): State<AppState>, req: Request, next: Next) -> Response
         unauthorized(&path)
     } else if (path == "/" || path == "/index.html") && method == Method::GET {
         match req.uri().query().and_then(strip_token_param) {
-            Some(rest) => redirect_with_cookie(&path, &rest, token.as_deref().unwrap_or_default()),
+            Some(rest) => redirect_with_cookie(
+                &path,
+                &rest,
+                accepted.map(String::as_str).unwrap_or_default(),
+            ),
             None => next.run(req).await,
         }
     } else {
@@ -703,6 +721,73 @@ mod tests {
     fn missing_type_is_rejected() {
         assert!(fill_randomness(&empty_state(), "p1", json!({ "player_id": "p1" })).is_err());
         assert!(fill_randomness(&empty_state(), "p1", json!("nope")).is_err());
+    }
+
+    fn cookie_headers(raw: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in raw {
+            headers.append(header::COOKIE, HeaderValue::from_str(value).expect("cookie header"));
+        }
+        headers
+    }
+
+    #[test]
+    fn a_shadowing_stale_cookie_does_not_mask_the_live_one() {
+        let token = Token::parse("live-token-0123456789abcdef").expect("token");
+        // Most specific `Path` first, exactly as a browser orders the pair.
+        let headers = cookie_headers(&[
+            "camelup_token=stale-token-0123456789abcde; camelup_token=live-token-0123456789abcdef",
+        ]);
+        let candidates = cookie_tokens(&headers);
+        assert_eq!(candidates.len(), 2, "both candidates must survive parsing");
+        assert_eq!(
+            authorized_candidate(&token, &candidates).map(String::as_str),
+            Some("live-token-0123456789abcdef")
+        );
+
+        // Spread across two `Cookie` headers (HTTP/2 clients) alike.
+        let headers = cookie_headers(&[
+            "camelup_token=stale-token-0123456789abcde",
+            "camelup_token=live-token-0123456789abcdef",
+        ]);
+        assert_eq!(
+            authorized_candidate(&token, &cookie_tokens(&headers)).map(String::as_str),
+            Some("live-token-0123456789abcdef")
+        );
+
+        // The live value in front keeps working, alone or alongside a stale one.
+        let headers = cookie_headers(&["camelup_token=live-token-0123456789abcdef; camelup_token=stale"]);
+        assert_eq!(
+            authorized_candidate(&token, &cookie_tokens(&headers)).map(String::as_str),
+            Some("live-token-0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn no_valid_candidate_returns_none() {
+        let token = Token::parse("live-token-0123456789abcdef").expect("token");
+
+        let headers = cookie_headers(&[
+            "camelup_token=stale-token-0123456789abcde",
+            "camelup_token=other-token-0123456789abcde",
+        ]);
+        assert_eq!(
+            cookie_tokens(&headers),
+            vec![
+                "stale-token-0123456789abcde".to_string(),
+                "other-token-0123456789abcde".to_string()
+            ]
+        );
+        assert_eq!(authorized_candidate(&token, &cookie_tokens(&headers)), None);
+
+        // No cookies at all.
+        assert_eq!(authorized_candidate(&token, &[]), None);
+        assert!(cookie_tokens(&HeaderMap::new()).is_empty());
+
+        // Empty values are not candidates, and unrelated names are ignored.
+        let headers = cookie_headers(&["camelup_token=; other=live-token-0123456789abcdef"]);
+        assert!(cookie_tokens(&headers).is_empty());
+        assert_eq!(authorized_candidate(&token, &cookie_tokens(&headers)), None);
     }
 
     #[test]

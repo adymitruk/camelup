@@ -20,6 +20,9 @@ use tower::ServiceExt;
 /// 16-byte minimum. Not a real credential.
 const TOKEN: &str = "test-token-0123456789abcdef";
 const WRONG_TOKEN: &str = "wrong-token-0123456789abcde";
+/// A `camelup_token` left behind at a narrower path (`/camelup`, `/camelup/`)
+/// by an earlier deploy. Browsers order it *before* the live `Path=/` cookie.
+const STALE_TOKEN: &str = "stale-token-0123456789abcde";
 const ROOM: &str = "camelup";
 
 // ------------------------------------------------------------------ harness
@@ -106,6 +109,35 @@ impl Reply {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
     }
+
+    /// Every `Set-Cookie` header, in the order the server emitted them.
+    fn set_cookies(&self) -> Vec<String> {
+        self.headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// One attribute of a `Set-Cookie` value (`Path`, `Max-Age`, the name itself…),
+/// case-insensitively by attribute name.
+fn cookie_attr(cookie: &str, name: &str) -> Option<String> {
+    cookie.split(';').map(str::trim).find_map(|attr| {
+        let (key, value) = attr.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_string())
+    })
+}
+
+/// The cookie for `path` whose `Max-Age` is `max_age`.
+fn cookie_for_path<'a>(cookies: &'a [String], path: &str, max_age: &str) -> Option<&'a String> {
+    cookies.iter().find(|cookie| {
+        cookie_attr(cookie, "Path").as_deref() == Some(path)
+            && cookie_attr(cookie, "Max-Age").as_deref() == Some(max_age)
+    })
 }
 
 async fn send(app: &Router, request: Request<Body>) -> Reply {
@@ -147,6 +179,15 @@ fn get_with_cookie(uri: &str, cookie: &str) -> Request<Body> {
         .expect("request")
 }
 
+/// One `Cookie` header per entry, as an HTTP/2 client may send them.
+fn get_with_cookies(uri: &str, cookies: &[&str]) -> Request<Body> {
+    let mut builder = Request::builder().method("GET").uri(uri);
+    for cookie in cookies {
+        builder = builder.header(header::COOKIE, *cookie);
+    }
+    builder.body(Body::empty()).expect("request")
+}
+
 fn post_json(uri: &str, value: &Value) -> Request<Body> {
     Request::builder()
         .method("POST")
@@ -177,7 +218,6 @@ fn with_token(path: &str) -> String {
 }
 
 // ------------------------------------------------------------ token matrix
-
 #[tokio::test]
 async fn every_route_is_401_without_a_token() {
     let harness = Harness::new();
@@ -294,6 +334,101 @@ async fn cookie_is_accepted_and_static_files_are_served() {
     let direct = send(&harness.app, get(&with_token("/camelup.js"))).await;
     assert_eq!(direct.status, StatusCode::OK);
     assert_eq!(direct.header(header::SET_COOKIE), "");
+}
+
+/// Browsers send one `camelup_token` per matching `Path`, most specific first,
+/// so a stale cookie left by an earlier build arrives *before* the live one and
+/// must not decide the gate on its own.
+#[tokio::test]
+async fn a_stale_cookie_at_another_path_does_not_shadow_the_valid_token() {
+    let harness = Harness::new();
+    let stale = format!("camelup_token={STALE_TOKEN}");
+    let live = format!("camelup_token={TOKEN}");
+
+    // Exactly what a browser sends under /camelup when a stale `Path=/camelup`
+    // cookie and the live `Path=/` cookie both exist: stale first.
+    let combined = format!("{stale}; {live}");
+    let reply = send(&harness.app, get_with_cookie("/api/state", &combined)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "stale-first cookie pair was rejected: {}",
+        reply.text()
+    );
+    assert_eq!(reply.json()["room"], ROOM);
+
+    // Two `Cookie` headers (HTTP/2 clients) behave the same way.
+    let reply = send(
+        &harness.app,
+        get_with_cookies("/api/state", &[stale.as_str(), live.as_str()]),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "two cookie headers: {}", reply.text());
+
+    // The whole gate, not just the API: the app shell and its assets.
+    let reply = send(&harness.app, get_with_cookie("/", &combined)).await;
+    assert_eq!(reply.status, StatusCode::OK, "app shell: {}", reply.text());
+    let reply = send(&harness.app, get_with_cookie("/camelup_bg.wasm", &combined)).await;
+    assert_eq!(reply.status, StatusCode::OK, "wasm: {}", reply.text());
+
+    // …and the valid cookie still works when it comes first, or alone.
+    let reply = send(&harness.app, get_with_cookie("/api/state", &format!("{live}; {stale}"))).await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    // Fail closed: a header with no valid candidate stays 401.
+    let reply = send(&harness.app, get_with_cookie("/api/state", &stale)).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    let reply = send(&harness.app, get_with_cookie("/api/state", &format!("{stale}; camelup_token={WRONG_TOKEN}"))).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
+/// The handshake repairs a browser that still holds a shadowing cookie: the
+/// live cookie at `Path=/` plus a `Max-Age=0` expiry for every path that can
+/// shadow it.
+#[tokio::test]
+async fn the_handshake_expires_shadowing_cookie_paths() {
+    let harness = Harness::new();
+    let reply = send(&harness.app, get(&with_token("/"))).await;
+    assert_eq!(reply.status, StatusCode::FOUND);
+
+    let cookies = reply.set_cookies();
+    assert_eq!(
+        cookies.len(),
+        3,
+        "expected the live cookie plus two expiries, got {cookies:#?}"
+    );
+
+    let live = cookie_for_path(&cookies, "/", "2592000").expect("live Path=/ cookie");
+    assert_eq!(
+        cookie_attr(live, "camelup_token").as_deref(),
+        Some(TOKEN),
+        "live cookie must carry the presented token: {live}"
+    );
+    for flag in ["HttpOnly", "SameSite=Strict", "Secure"] {
+        assert!(live.contains(flag), "live cookie is missing {flag}: {live}");
+    }
+
+    for path in ["/camelup", "/camelup/"] {
+        let expiry = cookie_for_path(&cookies, path, "0")
+            .unwrap_or_else(|| panic!("no Max-Age=0 expiry for Path={path}: {cookies:#?}"));
+        assert_eq!(
+            cookie_attr(expiry, "camelup_token").as_deref(),
+            Some(""),
+            "expiry must clear the name: {expiry}"
+        );
+        assert!(expiry.contains("Secure"), "expiry is missing Secure: {expiry}");
+    }
+
+    // `/index.html` is the same handshake and must repair too.
+    let reply = send(&harness.app, get(&with_token("/index.html"))).await;
+    assert_eq!(reply.status, StatusCode::FOUND);
+    let cookies = reply.set_cookies();
+    for path in ["/", "/camelup", "/camelup/"] {
+        assert!(
+            cookie_for_path(&cookies, path, if path == "/" { "2592000" } else { "0" }).is_some(),
+            "index.html handshake misses Path={path}: {cookies:#?}"
+        );
+    }
 }
 
 #[tokio::test]

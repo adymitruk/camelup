@@ -19,6 +19,33 @@ service. The certificate for `apps.dymitruk.com` already exists.
 | service | `/etc/systemd/system/camelup.service` (copy of `deploy/camelup.service`) |
 | nginx | `deploy/nginx-camelup.conf` inserted into `sites-enabled/apps.dymitruk.com.conf` |
 
+### Environment (what the binary actually reads)
+
+Set in the unit; the names come from `crates/server/src/config.rs`.
+
+| var | value | note |
+|---|---|---|
+| `CAMELUP_ADDR` | `127.0.0.1:8099` | loopback only; nginx is the only front door |
+| `CAMELUP_DATA` | `/var/lib/camelup` | event store root (`rooms/<room>.jsonl`) |
+| `CAMELUP_DIST` | `/opt/camelup/dist` | static bundle dir — **not** `CAMELUP_STATIC`; an unknown var is ignored and the default `dist` would be resolved against `WorkingDirectory` |
+| `CAMELUP_TOKEN_FILE` | `/home/ubuntu/.hermes/credentials/camelup-token` | `CAMELUP_TOKEN` (inline) takes precedence if set; with neither the server exits (fail closed) |
+
+## Verified against the public HTTPS URL
+
+```text
+GET /camelup/                      -> 401
+GET /camelup/?token=<token>        -> 302 Location: /camelup/  + Set-Cookie (HttpOnly; Secure; SameSite=Strict)
+GET /camelup/          (cookie)    -> 200 text/html
+GET /camelup/camelup_bg.wasm       -> 200 application/wasm
+GET /camelup/api/stream?since=0    -> event: hello
+GET /camelup (no trailing slash)   -> 301 /camelup/?<args>
+```
+
+Reproduce: `TOKEN=$(cat ~/.hermes/credentials/camelup-token)` then the curl
+lines under *Verify*. Browser proof against the public URL:
+`BASE=https://apps.dymitruk.com/camelup node verify/deployed.mjs` → writes
+`verify/deployed.png` + `verify/deployed.console.log`.
+
 ## Install / update
 
 ```bash

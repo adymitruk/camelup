@@ -1,0 +1,12 @@
+[package]
+name = "camelup-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GPUI views for Camel Up, shared by the wasm web target and an optional native binary."
+
+[dependencies]
+camelup-core = { path = "../core" }
+gpui-pre = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

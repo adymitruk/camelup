@@ -1,0 +1,18 @@
+[package]
+name = "camelup-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wasm32 entry point: boots GPUI on the browser platform and mounts the Camel Up board."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+camelup-core = { path = "../core" }
+camelup-ui = { path = "../ui" }
+gpui-pre = { workspace = true }
+gpui-pre-web = { workspace = true }
+wasm-bindgen = "0.2.121"
+console_error_panic_hook = "0.1"
+log = "0.4"

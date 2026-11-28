@@ -51,11 +51,9 @@ pub fn start() -> Result<(), JsValue> {
 
         let (player_id, name) = client::identity();
         let state = camelup_core::State::new(client::ROOM);
-        let board = cx.new(|_cx| {
-            camelup_ui::Board::with_command_sink(state, client::command_sink())
-        });
+        let board = cx.new(|_cx| camelup_ui::Board::new(state, client::command_sink()));
         board.update(cx, |board, cx| {
-            board.set_player(player_id.clone(), name.clone(), cx)
+            board.set_local_player(Some(player_id.clone()), cx)
         });
 
         let weak_board = board.downgrade();

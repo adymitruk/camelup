@@ -133,7 +133,7 @@ impl Client {
         remember_name(&name);
         *self.name.borrow_mut() = name.clone();
         let player_id = self.player_id.clone();
-        self.update_board(move |board, cx| board.set_player(player_id, name, cx));
+        self.update_board(move |board, cx| board.set_local_player(Some(player_id), cx));
     }
 
     /// Join the table with a name from the lobby overlay (or the stored one).

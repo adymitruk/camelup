@@ -6,6 +6,8 @@
 //! closure runs only after WebGPU/WebGL2 is ready. The handle must be kept alive
 //! for the lifetime of the page, hence the thread-local.
 
+mod client;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -46,11 +48,22 @@ pub fn start() -> Result<(), JsValue> {
             log::error!("failed to install bundled fonts: {error}");
         }
 
-        let state = camelup_core::State::new("camelup");
-        cx.open_window(WindowOptions::default(), |_window, cx| {
-            cx.new(|_cx| camelup_ui::Board::new(state))
-        })
-        .expect("failed to open the board window");
+        let (player_id, name) = client::identity();
+        let state = camelup_core::State::new(client::ROOM);
+        let board = cx.new(|_cx| {
+            camelup_ui::Board::with_command_sink(state, client::command_sink())
+        });
+        board.update(cx, |board, cx| {
+            board.set_player(player_id.clone(), name.clone(), cx)
+        });
+
+        let weak_board = board.downgrade();
+        let client = client::Client::new(cx.to_async(), weak_board, player_id, name);
+
+        cx.open_window(WindowOptions::default(), |_window, _cx| board)
+            .expect("failed to open the board window");
+
+        client::install(client);
     });
 
     APP_HANDLE.with(|slot| *slot.borrow_mut() = Some(handle));

@@ -111,7 +111,7 @@ impl Client {
             .clone()
             .spawn(async move |cx| {
                 this.set_status("connecting…");
-                match get_text(cx, &format!("/api/state?room={ROOM}")).await {
+                match get_text(cx, &format!("api/state?room={ROOM}")).await {
                     Ok(text) => match serde_json::from_str::<StateReply>(&text) {
                         Ok(reply) => {
                             let since = reply.seq;
@@ -301,7 +301,7 @@ impl Client {
             .clone()
             .spawn(async move |cx| {
                 let since = this.state.borrow().seq;
-                match get_text(cx, &format!("/api/events?room={ROOM}&since={since}")).await {
+                match get_text(cx, &format!("api/events?room={ROOM}&since={since}")).await {
                     Ok(text) => match serde_json::from_str::<EventsReply>(&text) {
                         Ok(reply) => {
                             let missed = reply.events.len();

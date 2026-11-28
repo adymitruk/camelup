@@ -11,7 +11,7 @@ Group=ubuntu
 WorkingDirectory=/opt/camelup
 Environment=CAMELUP_ADDR=127.0.0.1:8099
 Environment=CAMELUP_DATA=/var/lib/camelup
-Environment=CAMELUP_STATIC=/opt/camelup/dist
+Environment=CAMELUP_DIST=/opt/camelup/dist
 Environment=CAMELUP_TOKEN_FILE=/home/ubuntu/.hermes/credentials/camelup-token
 ExecStart=/opt/camelup/camelup-server
 Restart=always

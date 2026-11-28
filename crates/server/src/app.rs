@@ -163,10 +163,18 @@ fn unauthorized(path: &str) -> Response {
 }
 
 fn redirect_with_cookie(path: &str, rest_query: &str, token: &str) -> Response {
-    let location = if rest_query.is_empty() {
-        path.to_string()
+    // Relative Location: the app may be mounted under a path prefix (nginx
+    // `location /camelup/`), so resolving against the request URL keeps the
+    // prefix instead of sending the browser to the host root.
+    let target = if path == "/" || path == "/index.html" {
+        "./"
     } else {
-        format!("{path}?{rest_query}")
+        path
+    };
+    let location = if rest_query.is_empty() {
+        target.to_string()
+    } else {
+        format!("{target}?{rest_query}")
     };
     let cookie = format!(
         "{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Secure; Path=/; Max-Age={COOKIE_MAX_AGE}"

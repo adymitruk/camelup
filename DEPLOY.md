@@ -46,6 +46,32 @@ lines under *Verify*. Browser proof against the public URL:
 `BASE=https://apps.dymitruk.com/camelup node verify/deployed.mjs` → writes
 `verify/deployed.png` + `verify/deployed.console.log`.
 
+## Cookie handling (why multi-path cookies are tolerated)
+
+Browsers send **one `camelup_token` per matching `Path`**, most specific first.
+An earlier deploy can leave `camelup_token` at `Path=/camelup` or
+`Path=/camelup/`; that stale value arrives *before* the live `Path=/` one, and
+taking only the first cookie 401s every request under the prefix.
+
+* the gate compares **every** presented value constant-time and accepts the
+  request if **any** of them matches, so a stale cookie can never shadow a valid
+  one (a request with only stale/empty values is still 401);
+* the `?token=` handshake answers with the live cookie at `Path=/` **and**
+  `Max-Age=0` expiries for `Path=/camelup` and `Path=/camelup/`, so a browser
+  carrying the stale cookie is repaired on the next visit;
+* the handshake answers `HEAD` as well as `GET`, so `curl -I` shows the cookies.
+
+```bash
+TOKEN=$(cat ~/.hermes/credentials/camelup-token)
+# what the browser sends once the stale cookie exists: must be 200, not 401
+curl -s -o /dev/null -w '%{http_code}\n' \
+     -H "Cookie: camelup_token=stale-cookie-value; camelup_token=$TOKEN" \
+     https://apps.dymitruk.com/camelup/api/state          # 200
+# live cookie + two expiries
+curl -sS -D- -o /dev/null "https://apps.dymitruk.com/camelup/?token=$TOKEN" \
+     | grep -ci '^set-cookie:'                            # 3
+```
+
 ## Install / update
 
 ```bash

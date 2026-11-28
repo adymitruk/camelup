@@ -108,9 +108,26 @@ fn cookie_tokens(headers: &HeaderMap) -> Vec<String> {
 }
 
 /// The candidate that authenticates, if any.
+///
+/// Every candidate is compared, and `|=` (bitwise or, unlike `||`) does not
+/// short-circuit: the scan does not stop at the first mismatching cookie, so a
+/// stale `camelup_token` at a narrower path can never shadow a valid one. The
+/// comparison itself is constant-time inside [`Token::matches`].
 fn authorized_candidate<'a>(token: &Token, candidates: &'a [String]) -> Option<&'a String> {
-    let first = candidates.first()?;
-    token.matches(first).then_some(first)
+    let mut accepted: Option<&String> = None;
+    let mut any = false;
+    for candidate in candidates {
+        let hit = token.matches(candidate);
+        if hit && accepted.is_none() {
+            accepted = Some(candidate);
+        }
+        any |= hit;
+    }
+    if any {
+        accepted
+    } else {
+        None
+    }
 }
 
 fn percent_decode(input: &str) -> String {
@@ -178,6 +195,26 @@ fn unauthorized(path: &str) -> Response {
     }
 }
 
+/// Paths an earlier build could have pinned `camelup_token` to. A browser sends
+/// a cookie for the most specific matching path first, so these have to be
+/// expired on success or the stale value keeps shadowing the good one.
+const SHADOWED_COOKIE_PATHS: [&str; 2] = ["/camelup", "/camelup/"];
+
+/// The `Set-Cookie` values for a successful handshake: the live token at
+/// `Path=/`, plus a `Max-Age=0` expiry for every path that can shadow it, so a
+/// browser carrying the stale cookie is repaired by this very visit.
+fn handshake_cookies(token: &str) -> Vec<String> {
+    let mut cookies = vec![format!(
+        "{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Secure; Path=/; Max-Age={COOKIE_MAX_AGE}"
+    )];
+    for path in SHADOWED_COOKIE_PATHS {
+        cookies.push(format!(
+            "{COOKIE_NAME}=; HttpOnly; SameSite=Strict; Secure; Path={path}; Max-Age=0"
+        ));
+    }
+    cookies
+}
+
 fn redirect_with_cookie(path: &str, rest_query: &str, token: &str) -> Response {
     // Relative Location: the app may be mounted under a path prefix (nginx
     // `location /camelup/`), so resolving against the request URL keeps the
@@ -192,17 +229,16 @@ fn redirect_with_cookie(path: &str, rest_query: &str, token: &str) -> Response {
     } else {
         format!("{target}?{rest_query}")
     };
-    let cookie = format!(
-        "{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Secure; Path=/; Max-Age={COOKIE_MAX_AGE}"
-    );
 
     let mut builder = Response::builder()
         .status(StatusCode::FOUND)
         .header(header::LOCATION, location)
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::VARY, "Cookie");
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        builder = builder.header(header::SET_COOKIE, value);
+    for cookie in handshake_cookies(token) {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            builder = builder.header(header::SET_COOKIE, value);
+        }
     }
     builder
         .body(Body::empty())
@@ -245,7 +281,11 @@ async fn auth(State(app): State<AppState>, req: Request, next: Next) -> Response
 
     let response = if !authorized {
         unauthorized(&path)
-    } else if (path == "/" || path == "/index.html") && method == Method::GET {
+    } else if (path == "/" || path == "/index.html")
+        && (method == Method::GET || method == Method::HEAD)
+    {
+        // `HEAD` takes the same branch on purpose: curl -I is how an operator
+        // (or a monitor) checks the handshake, and it must see the cookies.
         match req.uri().query().and_then(strip_token_param) {
             Some(rest) => redirect_with_cookie(
                 &path,
@@ -756,7 +796,9 @@ mod tests {
         );
 
         // The live value in front keeps working, alone or alongside a stale one.
-        let headers = cookie_headers(&["camelup_token=live-token-0123456789abcdef; camelup_token=stale"]);
+        let headers = cookie_headers(&[
+            "camelup_token=live-token-0123456789abcdef; camelup_token=stale",
+        ]);
         assert_eq!(
             authorized_candidate(&token, &cookie_tokens(&headers)).map(String::as_str),
             Some("live-token-0123456789abcdef")

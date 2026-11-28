@@ -372,13 +372,18 @@ async fn a_stale_cookie_at_another_path_does_not_shadow_the_valid_token() {
     assert_eq!(reply.status, StatusCode::OK, "wasm: {}", reply.text());
 
     // …and the valid cookie still works when it comes first, or alone.
-    let reply = send(&harness.app, get_with_cookie("/api/state", &format!("{live}; {stale}"))).await;
+    let reply = send(
+        &harness.app,
+        get_with_cookie("/api/state", &format!("{live}; {stale}")),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::OK);
 
     // Fail closed: a header with no valid candidate stays 401.
     let reply = send(&harness.app, get_with_cookie("/api/state", &stale)).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-    let reply = send(&harness.app, get_with_cookie("/api/state", &format!("{stale}; camelup_token={WRONG_TOKEN}"))).await;
+    let body = format!("{stale}; camelup_token={WRONG_TOKEN}");
+    let reply = send(&harness.app, get_with_cookie("/api/state", &body)).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -429,6 +434,21 @@ async fn the_handshake_expires_shadowing_cookie_paths() {
             "index.html handshake misses Path={path}: {cookies:#?}"
         );
     }
+
+    // `curl -I` (HEAD) is the documented acceptance probe: it must see the same
+    // cookies, otherwise the check reads 0 and looks like a failure.
+    let head = Request::builder()
+        .method("HEAD")
+        .uri(with_token("/"))
+        .body(Body::empty())
+        .expect("request");
+    let reply = send(&harness.app, head).await;
+    assert_eq!(reply.status, StatusCode::FOUND, "HEAD handshake");
+    assert_eq!(
+        reply.set_cookies().len(),
+        3,
+        "HEAD handshake must carry the same cookies"
+    );
 }
 
 #[tokio::test]

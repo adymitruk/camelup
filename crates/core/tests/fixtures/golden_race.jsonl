@@ -85,6 +85,6 @@
 {"seq":85,"ts":85,"actor":"driver","payload":{"type":"pyramid_ticket_taken","player_id":"p2"}}
 {"seq":86,"ts":86,"actor":"driver","payload":{"type":"die_revealed","die":{"die":"racing","color":"blue"},"value":3}}
 {"seq":87,"ts":87,"actor":"driver","payload":{"type":"camel_moved","camel":{"kind":"racing","color":"blue"},"from":14,"to":17,"carried":[{"kind":"racing","color":"green"}],"spectator_owner":null,"spectator_boo":null,"final_space":17}}
-{"seq":88,"ts":88,"actor":"driver","payload":{"type":"leg_scored","leg":4,"ranking":["blue","green","yellow","red","purple"],"deltas":{"p0":-1,"p1":5,"p2":1}}}
-{"seq":89,"ts":89,"actor":"driver","payload":{"type":"race_finished","winner":"blue","loser":"purple","ranking":["blue","green","yellow","red","purple"]}}
+{"seq":88,"ts":88,"actor":"driver","payload":{"type":"leg_scored","leg":4,"ranking":["green","blue","yellow","red","purple"],"deltas":{"p0":-1,"p1":1,"p2":1}}}
+{"seq":89,"ts":89,"actor":"driver","payload":{"type":"race_finished","winner":"green","loser":"purple","ranking":["green","blue","yellow","red","purple"]}}
 {"seq":90,"ts":90,"actor":"driver","payload":{"type":"final_scored","deltas":{"p1":4}}}

@@ -6,7 +6,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use camelup_core::{apply, Event, State};
+use camelup_core::{apply, CamelColor, Event, State};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -57,8 +57,10 @@ fn golden_log_replays_byte_identically() {
         apply(&mut folded, event);
     }
 
-    let first = serde_json::to_string(&camelup_core::replay("golden", &log)).unwrap();
-    let second = serde_json::to_string(&camelup_core::replay("golden", &log)).unwrap();
+    let first_state = camelup_core::replay("golden", &log);
+    let second_state = camelup_core::replay("golden", &log);
+    let first = serde_json::to_string(&first_state).unwrap();
+    let second = serde_json::to_string(&second_state).unwrap();
     assert_eq!(first, second, "replay is deterministic");
     assert_eq!(
         first,
@@ -66,17 +68,47 @@ fn golden_log_replays_byte_identically() {
         "incremental folding equals a fresh replay"
     );
 
-    let snapshot = std::fs::read_to_string(fixtures_dir().join("golden_state.json")).unwrap();
-    let expected: State = serde_json::from_str(&snapshot).unwrap();
+    // Scoring and the coin ledger are part of the determinism guarantee.
+    assert_eq!(
+        first_state.leg_results, second_state.leg_results,
+        "replay always produces the same leg results"
+    );
+    assert!(
+        !first_state.leg_results.is_empty(),
+        "the fixture is a complete race and must have scored at least one leg"
+    );
+    for player in &first_state.players {
+        let coins_second = second_state.player(&player.id).unwrap().coins;
+        assert_eq!(
+            player.coins, coins_second,
+            "coin totals are identical across replays for {}",
+            player.id
+        );
+        assert!(player.coins >= 0, "no player can owe the bank");
+    }
+
+    // A serde_json value snapshot: the whole final state, not just the parts we
+    // remembered to assert on.
+    let snapshot_raw = std::fs::read_to_string(fixtures_dir().join("golden_state.json")).unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot_raw).unwrap();
+    let replayed = serde_json::to_value(&first_state).unwrap();
+    assert_eq!(
+        replayed, snapshot,
+        "replay must reproduce the committed final state value exactly"
+    );
+
+    let expected: State = serde_json::from_str(&snapshot_raw).unwrap();
     assert_eq!(
         expected, folded,
         "replay must reproduce the committed final state exactly"
     );
     assert_eq!(folded.phase, camelup_core::Phase::Finished);
     assert!(folded.winner.is_some() && folded.loser.is_some());
-    for player in &folded.players {
-        assert!(player.coins >= 0);
-    }
+    assert_eq!(folded.final_ranking.len(), CamelColor::ALL.len());
+    assert_eq!(folded.final_ranking[0], folded.winner.unwrap());
+    assert_eq!(*folded.final_ranking.last().unwrap(), folded.loser.unwrap());
+    assert!(folded.race_over());
+    assert_eq!(folded.seq, log.len() as u64);
 }
 
 #[test]

@@ -35,11 +35,11 @@
 
       async function refresh() {
         try {
-          const state = await fetch("/api/state?room=camelup", { credentials: "same-origin" });
-          if (!state.ok) throw new Error("GET /api/state → HTTP " + state.status);
+          const state = await fetch("api/state?room=camelup", { credentials: "same-origin" });
+          if (!state.ok) throw new Error("GET api/state → HTTP " + state.status);
           const snapshot = await state.json();
-          const events = await fetch("/api/events?room=camelup&since=0", { credentials: "same-origin" });
-          if (!events.ok) throw new Error("GET /api/events → HTTP " + events.status);
+          const events = await fetch("api/events?room=camelup&since=0", { credentials: "same-origin" });
+          if (!events.ok) throw new Error("GET api/events → HTTP " + events.status);
           const body = await events.json();
           const rows = (body.events || []).slice(-LIMIT).reverse();
           meta.textContent =

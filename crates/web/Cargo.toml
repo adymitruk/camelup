@@ -13,6 +13,6 @@ camelup-core = { path = "../core" }
 camelup-ui = { path = "../ui" }
 gpui-pre = { workspace = true }
 gpui-pre-web = { workspace = true }
-wasm-bindgen = "0.2.121"
+wasm-bindgen = "0.2.130"
 console_error_panic_hook = "0.1"
 log = "0.4"

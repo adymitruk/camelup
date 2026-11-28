@@ -6,7 +6,7 @@
 //! events come back through the event stream.
 
 use camelup_core::{CamelColor, Die, Phase, State};
-use gpui::{div, px, rgb, rgba, FontWeight, ParentElement, Render, Styled};
+use gpui::{div, px, rgb, rgba, FontWeight, IntoElement, ParentElement, Render, Styled};
 
 pub const FONT_FAMILY: &str = "DejaVu Sans";
 
@@ -181,5 +181,3 @@ pub fn describe_phase(phase: Phase) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
-fn _assert_into_element<T: IntoElement>(_: T) {}

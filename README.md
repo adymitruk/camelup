@@ -1,5 +1,7 @@
 # Camel Up — Rust + GPUI, event-sourced, token-gated
 
+**Live:** https://apps.dymitruk.com/camelup/ — add `?token=<value from ~/.hermes/credentials/camelup-token>` on the first request; the server swaps it for an `HttpOnly` cookie and redirects to the clean URL.
+
 A playable **Camel Up (2nd edition)** for 2–8 players. The domain, the server and
 the board are all Rust:
 

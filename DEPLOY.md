@@ -91,6 +91,29 @@ timeout 5 curl -N -b /tmp/cj https://apps.dymitruk.com/camelup/api/stream?since=
 * logs: `journalctl -u camelup -f` (request lines redact `token=***`)
 * state: `curl -b /tmp/cj https://apps.dymitruk.com/camelup/api/replay | jq .seq`
 * the event files are the source of truth — back them up, never edit them.
+
+### Data-dir discipline (important)
+
+`/var/lib/camelup/rooms/` holds **exactly one file per room**: `camelup.jsonl`.
+It is append-only. Specifically, in that directory:
+
+* **no rotation** — do not rename it to `camelup.jsonl.<epoch>` and start a new
+  one; the log *is* the state, boot replays it, and a rename silently resets the
+  game;
+* **no evidence copies / no second copies** — a stray `camelup.jsonl.<epoch>`
+  sitting next to the real file (each starting at `seq: 1`) invites someone to
+  "restore" the wrong one. Test/e2e logs belong in the repo under
+  `verify/outputs/`, never here;
+* **never truncate, recreate or `--delete` it** on redeploy. Restarting the
+  service must be the only write path; a restart on the same `CAMELUP_DATA`
+  replays the log and comes back with an identical `/api/state`;
+* **one instance only** — the unit has `Restart=always`. Never run a second copy
+  against `:8099` (or point a test at `/var/lib/camelup`); use a scratch dir and
+  a scratch port for verification, and stop it when the test ends.
+
+Historic e2e scratch logs that were found in the production data dir have been
+moved to `verify/outputs/prod-data-scratch/` (committed as evidence).
+
 * rollback: `sudo systemctl stop camelup`, put the previous binary/dist back,
   `sudo systemctl start camelup`. The event log stays valid across versions as
   long as the event schema does not change.

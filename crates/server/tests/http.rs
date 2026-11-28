@@ -229,7 +229,9 @@ async fn index_with_query_token_sets_cookie_and_redirects() {
     let harness = Harness::new();
     let reply = send(&harness.app, get(&with_token("/"))).await;
     assert_eq!(reply.status, StatusCode::FOUND, "{:?}", reply.text());
-    assert_eq!(reply.header(header::LOCATION), "/");
+    // Relative Location on purpose: it resolves against the request URL, so the
+    // browser keeps any path prefix the app is mounted under (/camelup/).
+    assert_eq!(reply.header(header::LOCATION), "./");
 
     let cookie = reply.header(header::SET_COOKIE).to_string();
     let cookie = cookie.to_ascii_lowercase();
@@ -242,15 +244,15 @@ async fn index_with_query_token_sets_cookie_and_redirects() {
     // The secret must not survive into the redirect target.
     assert!(!reply.header(header::LOCATION).contains("token="));
 
-    // `/index.html` behaves the same and keeps the path.
+    // `/index.html` behaves the same and stays inside the mounted path.
     let reply = send(&harness.app, get(&with_token("/index.html"))).await;
     assert_eq!(reply.status, StatusCode::FOUND);
-    assert_eq!(reply.header(header::LOCATION), "/index.html");
+    assert_eq!(reply.header(header::LOCATION), "./");
 
     // Other query parameters survive the redirect; the token does not.
     let reply = send(&harness.app, get(&format!("/?room={ROOM}&token={TOKEN}"))).await;
     assert_eq!(reply.status, StatusCode::FOUND);
-    assert_eq!(reply.header(header::LOCATION), format!("/?room={ROOM}"));
+    assert_eq!(reply.header(header::LOCATION), format!("./?room={ROOM}"));
 }
 
 #[tokio::test]

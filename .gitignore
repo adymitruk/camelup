@@ -3,6 +3,7 @@
 /data
 *.log
 !verify/outputs/*.log
+!verify/deployed.console.log
 .DS_Store
 .worktrees/
 

@@ -2,6 +2,7 @@
 /dist
 /data
 *.log
+!verify/outputs/*.log
 .DS_Store
 .worktrees/
 

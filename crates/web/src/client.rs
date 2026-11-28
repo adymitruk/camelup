@@ -142,6 +142,14 @@ impl Client {
     }
 
     fn open_stream(self: &Rc<Self>, since: u64) {
+        // `?no_sse=1` is a screenshot/debug aid: it keeps the page load finite
+        // for headless capture, the board still renders the fetched state.
+        if let Some(window) = web_sys::window()
+            && window.location().search().unwrap_or_default().contains("no_sse")
+        {
+            self.set_status("static snapshot (SSE disabled)");
+            return;
+        }
         let url = format!("/api/stream?room={ROOM}&since={since}");
         let Ok(source) = EventSource::new(&url) else {
             self.set_status("SSE unsupported in this browser");

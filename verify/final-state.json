@@ -1,0 +1,308 @@
+{
+  "behind_start": [],
+  "current_player": 0,
+  "dice_in_pyramid": [
+    {
+      "color": "purple",
+      "die": "racing"
+    },
+    {
+      "color": "white",
+      "die": "grey"
+    }
+  ],
+  "final_ranking": [
+    "red",
+    "yellow",
+    "blue",
+    "green",
+    "purple"
+  ],
+  "finished": [
+    {
+      "color": "red",
+      "kind": "racing"
+    }
+  ],
+  "hands": {
+    "p0": [
+      "blue",
+      "green",
+      "purple",
+      "red",
+      "yellow"
+    ],
+    "p1": [
+      "blue",
+      "green",
+      "purple",
+      "red",
+      "yellow"
+    ],
+    "p2": [
+      "blue",
+      "green",
+      "purple",
+      "red",
+      "yellow"
+    ],
+    "probe": [
+      "blue",
+      "green",
+      "purple",
+      "red",
+      "yellow"
+    ]
+  },
+  "held": [
+    {
+      "player_id": "probe",
+      "ticket": {
+        "kind": "pyramid_ticket"
+      }
+    },
+    {
+      "player_id": "p0",
+      "ticket": {
+        "kind": "pyramid_ticket"
+      }
+    },
+    {
+      "player_id": "p1",
+      "ticket": {
+        "kind": "pyramid_ticket"
+      }
+    },
+    {
+      "player_id": "p2",
+      "ticket": {
+        "kind": "pyramid_ticket"
+      }
+    }
+  ],
+  "leg": 5,
+  "leg_results": [
+    {
+      "deltas": {
+        "p0": 1,
+        "p1": 1,
+        "p2": 1,
+        "probe": 2
+      },
+      "leg": 1,
+      "ranking": [
+        "red",
+        "purple",
+        "yellow",
+        "blue",
+        "green"
+      ]
+    },
+    {
+      "deltas": {
+        "p0": 2,
+        "p1": 1,
+        "p2": 1,
+        "probe": 1
+      },
+      "leg": 2,
+      "ranking": [
+        "red",
+        "purple",
+        "blue",
+        "green",
+        "yellow"
+      ]
+    },
+    {
+      "deltas": {
+        "p0": 1,
+        "p1": 2,
+        "p2": 1,
+        "probe": 1
+      },
+      "leg": 3,
+      "ranking": [
+        "red",
+        "purple",
+        "green",
+        "yellow",
+        "blue"
+      ]
+    },
+    {
+      "deltas": {
+        "p0": 1,
+        "p1": 1,
+        "p2": 2,
+        "probe": 1
+      },
+      "leg": 4,
+      "ranking": [
+        "red",
+        "green",
+        "blue",
+        "purple",
+        "yellow"
+      ]
+    },
+    {
+      "deltas": {
+        "p0": 1,
+        "p1": 1,
+        "p2": 1,
+        "probe": 1
+      },
+      "leg": 5,
+      "ranking": [
+        "red",
+        "yellow",
+        "blue",
+        "green",
+        "purple"
+      ]
+    }
+  ],
+  "leg_tickets": {
+    "blue": [
+      2,
+      2,
+      3,
+      5
+    ],
+    "green": [
+      2,
+      2,
+      3,
+      5
+    ],
+    "purple": [
+      2,
+      2,
+      3,
+      5
+    ],
+    "red": [
+      2,
+      2,
+      3,
+      5
+    ],
+    "yellow": [
+      2,
+      2,
+      3,
+      5
+    ]
+  },
+  "loser": "purple",
+  "loser_bets": [],
+  "out_of_race": [],
+  "phase": "finished",
+  "players": [
+    {
+      "coins": 9,
+      "id": "probe",
+      "name": "Probe"
+    },
+    {
+      "coins": 9,
+      "id": "p0",
+      "name": "Player 0"
+    },
+    {
+      "coins": 9,
+      "id": "p1",
+      "name": "Player 1"
+    },
+    {
+      "coins": 9,
+      "id": "p2",
+      "name": "Player 2"
+    }
+  ],
+  "pyramid_tickets_left": 1,
+  "revealed": [
+    {
+      "die": {
+        "color": "green",
+        "die": "racing"
+      },
+      "value": 1
+    },
+    {
+      "die": {
+        "color": "blue",
+        "die": "racing"
+      },
+      "value": 1
+    },
+    {
+      "die": {
+        "color": "yellow",
+        "die": "racing"
+      },
+      "value": 3
+    },
+    {
+      "die": {
+        "color": "red",
+        "die": "racing"
+      },
+      "value": 3
+    }
+  ],
+  "room": "camelup",
+  "seq": 84,
+  "spaces": [
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [
+      {
+        "color": "purple",
+        "kind": "racing"
+      }
+    ],
+    [
+      {
+        "color": "green",
+        "kind": "racing"
+      },
+      {
+        "color": "blue",
+        "kind": "racing"
+      }
+    ],
+    [
+      {
+        "color": "yellow",
+        "kind": "racing"
+      }
+    ],
+    [],
+    [
+      {
+        "color": "white",
+        "kind": "crazy"
+      },
+      {
+        "color": "black",
+        "kind": "crazy"
+      }
+    ],
+    [],
+    [],
+    []
+  ],
+  "spectators": [],
+  "start_player": 0,
+  "winner": "red",
+  "winner_bets": []
+}

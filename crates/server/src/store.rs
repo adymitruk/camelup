@@ -270,23 +270,23 @@ impl RoomInner {
             return Ok(Vec::new());
         }
 
+        let start_seq = self.next_seq();
         let mut prev = self.last_hash();
-        let mut seq = self.next_seq();
         let mut appended = Vec::with_capacity(payloads.len());
         let mut buffer = String::new();
 
-        for payload in payloads {
+        for (offset, payload) in payloads.into_iter().enumerate() {
+            let seq = start_seq + offset as u64;
             let hash = event_digest(&prev, seq, ts, actor, &payload);
             let stored = StoredEvent {
                 seq,
                 ts,
                 actor: actor.to_string(),
-                prev_hash: prev,
+                prev_hash: prev.clone(),
                 hash: hash.clone(),
                 event: payload,
             };
             prev = hash;
-            seq += 1;
             buffer.push_str(&serde_json::to_string(&stored)?);
             buffer.push('\n');
             appended.push(stored);

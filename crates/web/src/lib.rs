@@ -7,6 +7,7 @@
 //! for the lifetime of the page, hence the thread-local.
 
 mod client;
+mod lobby;
 
 use std::borrow::Cow;
 use std::cell::RefCell;

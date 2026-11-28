@@ -12,5 +12,6 @@ cargo rustc -p camelup-web --target "$TARGET" --release -- -C link-arg=-zstack-s
 mkdir -p dist
 wasm-bindgen "$WASM" --target web --no-typescript --out-dir dist --out-name camelup
 cp web/index.html dist/index.html
+cp web/debug.html dist/debug.html
 
 ls -lh dist

@@ -3,23 +3,86 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#171512" />
+    <meta name="theme-color" content="#14110e" />
     <title>Camel Up — GPUI</title>
     <style>
-      html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #171512; }
+      html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #14110e; }
       body { font-family: "DejaVu Sans", system-ui, sans-serif; }
       #boot {
         position: fixed; inset: 0; display: grid; place-items: center;
         color: #e8cfa3; font-size: 14px; letter-spacing: .12em; text-transform: uppercase;
+        z-index: 30;
       }
       #boot.gone { display: none; }
       #fatal {
         position: fixed; inset: 0; padding: 24px; overflow: auto;
-        color: #ffb4a2; background: #171512; font: 13px/1.5 ui-monospace, monospace; white-space: pre-wrap;
+        color: #ffb4a2; background: #14110e; font: 13px/1.5 ui-monospace, monospace; white-space: pre-wrap;
+        z-index: 40;
       }
+
+      /* Lobby overlay: shown by wasm only while the room is in the Lobby phase.
+         gpui-pre 0.3.14 has no text-input element, so the name field is HTML. */
+      #lobby {
+        position: fixed; inset: auto 0 0 0; z-index: 20;
+        display: none;               /* wasm flips this to flex */
+        justify-content: center;
+        padding: 16px 16px 64px;   /* clears GPUI's own bottom status bar */
+        pointer-events: none;
+        font-family: "DejaVu Sans", system-ui, sans-serif;
+      }
+      #lobby .card {
+        pointer-events: auto;
+        width: min(460px, 100%);
+        background: rgba(36, 28, 20, .96);
+        border: 1px solid rgba(255, 255, 255, .08);
+        border-radius: 10px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, .45);
+        padding: 14px 16px;
+        color: #f6ebd4;
+      }
+      #lobby h1 {
+        margin: 0 0 2px; font-size: 15px; letter-spacing: .10em; text-transform: uppercase;
+        color: #e8c060;
+      }
+      #lobby .sub { margin: 0 0 10px; font-size: 11px; color: #9c8a6e; }
+      #lobby .row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+      #lobby input { flex: 1 1 auto; min-width: 0; }
+      #lobby input, #lobby button {
+        font: inherit; font-size: 13px; border-radius: 6px; padding: 8px 10px;
+        border: 1px solid rgba(255, 255, 255, .14);
+      }
+      #lobby input { background: #14110e; color: #f6ebd4; }
+      #lobby input:focus { outline: 2px solid #e8c060; outline-offset: 1px; }
+      #lobby button {
+        background: #e8c060; color: #2a2118; font-weight: bold; cursor: pointer;
+        border-color: transparent; white-space: nowrap;
+      }
+      #lobby button.secondary { background: #2e9e5b; color: #f6ebd4; }
+      #lobby button:disabled { background: #3a2c1e; color: #8a7659; cursor: not-allowed; }
+      #lobby .roster { margin: 0 0 4px; font-size: 12px; color: #f6ebd4; opacity: .9; }
+      #lobby .hint { margin: 0; font-size: 11px; color: #9c8a6e; }
+      #lobby .status { margin: 6px 0 0; font-size: 11px; color: #8a7659; font-family: ui-monospace, monospace; }
     </style>
   </head>
   <body>
+    <div id="lobby">
+      <section class="card">
+        <h1>Camel Up</h1>
+        <p class="sub">event-sourced table · join, then start the race</p>
+        <div class="row" id="join-row">
+          <input id="name" type="text" maxlength="24" autocomplete="nickname" spellcheck="false"
+                 aria-label="your name" placeholder="your name" />
+          <button id="join">Join table</button>
+        </div>
+        <div class="row">
+          <button id="start" class="secondary" disabled>Start race</button>
+        </div>
+        <p class="roster" id="roster">no players yet</p>
+        <p class="hint" id="hint">pick a name, then join the table</p>
+        <p class="status" id="status"></p>
+      </section>
+    </div>
+
     <div id="boot">shuffling camels…</div>
     <script type="module">
       import init from "./camelup.js";
@@ -28,6 +91,7 @@
         .then(() => boot.classList.add("gone"))
         .catch((error) => {
           console.error(error);
+          boot.classList.add("gone");
           const pre = document.createElement("pre");
           pre.id = "fatal";
           pre.textContent = "WASM start failed:\n" + (error && error.stack ? error.stack : String(error));

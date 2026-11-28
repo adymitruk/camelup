@@ -1,6 +1,7 @@
 //! Shared helpers for the core integration tests: a tiny command harness that
 //! validates a command, wraps the resulting payloads into events and folds them
 //! with `apply`, exactly like the server does.
+#![allow(dead_code)]
 
 use camelup_core::{
     apply, validate, CamelColor, Command, CrazyColor, Die, Event, EventPayload, Phase, Player,

@@ -9,7 +9,7 @@
     {
       "id": "p1",
       "name": "Player 1",
-      "coins": 10
+      "coins": 6
     },
     {
       "id": "p2",
@@ -65,11 +65,11 @@
   "finished": [
     {
       "kind": "racing",
-      "color": "blue"
+      "color": "green"
     },
     {
       "kind": "racing",
-      "color": "green"
+      "color": "blue"
     }
   ],
   "out_of_race": [],
@@ -251,27 +251,27 @@
     {
       "leg": 4,
       "ranking": [
-        "blue",
         "green",
+        "blue",
         "yellow",
         "red",
         "purple"
       ],
       "deltas": {
         "p0": -1,
-        "p1": 5,
+        "p1": 1,
         "p2": 1
       }
     }
   ],
   "final_ranking": [
-    "blue",
     "green",
+    "blue",
     "yellow",
     "red",
     "purple"
   ],
-  "winner": "blue",
+  "winner": "green",
   "loser": "purple",
   "seq": 90
 }

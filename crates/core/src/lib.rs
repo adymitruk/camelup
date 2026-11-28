@@ -199,7 +199,8 @@ pub struct State {
     /// (crazy camels and any racing camels they dragged along). Ranking-wise
     /// these are the least advanced camels. Bottom→top order.
     pub behind_start: Vec<Camel>,
-    /// Racing camels that crossed the finish line forward, in crossing order.
+    /// Racing camels that crossed the finish line forward, in ranking order
+    /// (the camel on top of the crossing unit first).
     pub finished: Vec<Camel>,
     /// Crazy camels carried forward across the finish line. They are set aside
     /// (the rulebook removes them) and never ranked.
@@ -497,7 +498,9 @@ fn place_under(state: &mut State, space: u8, unit: &[Camel]) {
 }
 
 fn go_to_finish(state: &mut State, unit: &[Camel]) {
-    for camel in unit {
+    // `unit` is bottom→top; the camel on top is the most advanced, so the
+    // ranking order of a unit that crosses together is top→bottom.
+    for camel in unit.iter().rev() {
         if camel.is_racing() {
             state.finished.push(*camel);
         } else {
@@ -694,7 +697,7 @@ fn resolve_die(state: &mut State, die: Die, value: u8) -> Vec<EventPayload> {
 
     let tile = state
         .spectator_at(to)
-        .filter(|_| to >= 1 && to <= TRACK_SPACES)
+        .filter(|_| (1..=TRACK_SPACES).contains(&to))
         .cloned();
 
     // "Forward" is the unit's own direction of travel: racing camels move
@@ -757,7 +760,7 @@ fn fold_camel_moved(
     }
 
     let mut unit: Vec<Camel> = Vec::new();
-    if from >= 1 && from <= TRACK_SPACES {
+    if (1..=TRACK_SPACES).contains(&from) {
         let stack = &mut state.spaces[from as usize];
         if let Some(idx) = stack.iter().position(|c| *c == camel) {
             unit = stack.split_off(idx);
@@ -835,9 +838,10 @@ fn reset_leg(state: &mut State, next_leg: u32) {
     state.spectators.clear();
     state.dice_in_pyramid = all_dice();
     // The starting-player marker passes to the player on the acting player's
-    // left; that player opens the new leg.
+    // left; that player opens the new leg. `current_player` was already
+    // advanced past the actor before the die resolved, so it holds exactly that
+    // player and must not be swapped back.
     state.start_player = state.current_player;
-    state.current_player = state.start_player;
 }
 
 /// Resolve the two overall piles: correct cards pay 8/5/3/2/1 in placement

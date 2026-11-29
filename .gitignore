@@ -1,10 +1,12 @@
 /target
+/target-clippy
 /dist
 /data
 *.log
-!verify/outputs/*.log
-!verify/deployed.console.log
 .DS_Store
 .worktrees/
 
-.worktrees/
+# verification run artifacts (scripts and ARTIFACTS.md stay tracked)
+/verify/outputs/
+/verify/screens/
+/verify/*.png

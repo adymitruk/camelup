@@ -37,9 +37,10 @@ CAMELUP_TOKEN_FILE=~/.hermes/credentials/camelup-token \
 
 `cargo run -p camelup-server` does the same thing with the same environment
 variables. On this box the app is installed as a systemd unit
-(`deploy/camelup.service`, `CAMELUP_ADDR=127.0.0.1:8099`,
-`CAMELUP_DATA=/var/lib/camelup`, `CAMELUP_DIST=/opt/camelup/dist`); see
-`DEPLOY.md` for the install script and the nginx `/camelup/` location.
+(`CAMELUP_ADDR=127.0.0.1:8099`, `CAMELUP_DATA=/var/lib/camelup`,
+`CAMELUP_DIST=/opt/camelup/dist`). Deployment assets live **outside this repo**,
+in `~/deploy/camelup/` (service unit, nginx `/camelup/` location, `install.sh`,
+and `DEPLOY.md`).
 
 Token resolution order: `CAMELUP_TOKEN` env var, then `$CAMELUP_TOKEN_FILE`
 (default `~/.hermes/credentials/camelup-token`). A missing, unreadable or
@@ -119,7 +120,6 @@ crates/server  app.rs (router, token gate), store.rs (JSONL + hash chain), sse.r
 crates/ui      lib.rs (board), art.rs (projected-3D pieces)
 crates/web     lib.rs (GPUI wasm entry), client.rs (fetch + SSE), lobby.rs
 web/           index.html boot page, debug.html event feed
-deploy/        systemd unit + nginx location + install.sh
 verify/        acceptance scripts, browser evidence, outputs/, ARTIFACTS.md
 reference/     photos of the physical components the pieces were matched to
 docs/          RULES.md (rulebook distilled), API.md (contract)

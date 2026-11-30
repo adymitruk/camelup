@@ -1000,8 +1000,9 @@
         },
 
         /* Rebuild/update all 3D character stations around the perimeter of the board. */
-        syncPlayers(players, currentPlayerIdx, phase, desertTiles, hostSid = null) {
+        syncPlayers(players, currentPlayerIdx, phase, desertTiles, hostSid = null, botDifficulty = null) {
           if (!this.ready) return;
+          if (botDifficulty) this.botDifficulty = botDifficulty;
           // Remove stations for seats no longer present
           const activeSeats = new Set((players || []).map((p, idx) => (p.seat != null ? p.seat : idx)));
           Object.keys(this.playerStations).forEach((k) => {
@@ -1155,7 +1156,8 @@
 
             // Update nameplate texture when changed
             const labelTop = `${isHostSeat ? '👑 ' : ''}${style.icon} ${p.name}${p.isAI ? ' 🤖' : ''}`;
-            const statusTag = p.isAI ? 'BOT' : (connected ? '' : 'OFFLINE');
+            const botTag = (this.botDifficulty || 'hard').toUpperCase();
+            const statusTag = p.isAI ? botTag : (connected ? '' : 'OFFLINE');
             const labelSub = `${p.coins != null ? p.coins : 3}💰 · 🎟${p.pyramidTickets || 0} · 🃏${p.raceCardsLeft != null ? p.raceCardsLeft : 5}${statusTag ? ' · ' + statusTag : ''}`;
             const sig = `${labelTop}|${labelSub}|${statusColor}|${isHostSeat}`;
             if (st.lastNameSig !== sig) {
@@ -1245,7 +1247,7 @@
         },
 
         /* Show lobby seats as 3D characters around the board before the race starts! */
-        syncLobbySeats(seats, hostSid = null) {
+        syncLobbySeats(seats, hostSid = null, botDifficulty = null) {
           if (!this.ready) return;
           const pseudo = (seats || []).map((row) => ({
             id: row.pid || `seat-${row.seat}`,
@@ -1259,7 +1261,7 @@
             legBets: [],
             raceCardsLeft: 5
           }));
-          this.syncPlayers(pseudo, -1, 'lobby', {}, hostSid);
+          this.syncPlayers(pseudo, -1, 'lobby', {}, hostSid, botDifficulty);
         },
 
         createCamelMesh(def) {

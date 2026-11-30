@@ -476,7 +476,7 @@
             if (myGen !== pickerPollGen) return;
             if (info && info.valid && info.seq !== since) {
               since = info.seq;
-              Scene3D.syncLobbySeats(info.seats || [], info.hostSid);
+              Scene3D.syncLobbySeats(info.seats || [], info.hostSid, info.botDifficulty);
               renderCharacterPicker(info, isAddingLocal, true);
             }
           } catch (err) {
@@ -523,7 +523,7 @@
           State.tableId = info.tableId;
           if (info.shareToken) State.inviteToken = info.shareToken;
           // Render the 3D characters around the board immediately so you see who's seated!
-          Scene3D.syncLobbySeats(info.seats || [], info.hostSid);
+          Scene3D.syncLobbySeats(info.seats || [], info.hostSid, info.botDifficulty);
 
           // If this browser already holds seat(s) at THIS table, resume directly!
           if (info.mySeats && info.mySeats.length > 0) {
@@ -568,7 +568,8 @@
           ? 'Pick another character on this screen'
           : (info.phase === 'lobby' ? 'Choose your character (live synced)' : (info.phase === 'playing' ? 'Race in progress — watch live!' : 'Race finished'));
         $('invite-title').textContent = info.label || 'Camel Up Table';
-        $('invite-label').textContent = `${rows.length} seats · ${info.aiCount} robot${info.aiCount === 1 ? '' : 's'} · ${formatExpiry(info.tokenExpiresAt)}`;
+        const pickerBotTag = info.aiCount > 0 ? ` (${botDifficultyLabel(info.botDifficulty)})` : '';
+        $('invite-label').textContent = `${rows.length} seats · ${info.aiCount} robot${info.aiCount === 1 ? '' : 's'}${pickerBotTag} · ${formatExpiry(info.tokenExpiresAt)}`;
 
         const grid = $('seat-grid');
         grid.innerHTML = '';
@@ -587,7 +588,7 @@
             btn.className = `${base} bg-black/25 border-white/5 opacity-60`;
             btn.disabled = true;
             btn.innerHTML = `<div class="flex items-center justify-between text-[10px] uppercase tracking-wider" style="color:${ch.color}">
-                <span>${ch.icon} ${ch.name}</span><span>🤖</span></div>
+                <span>${ch.icon} ${ch.name}</span><span>🤖 ${botDifficultyLabel(info.botDifficulty)}</span></div>
               <div class="text-xs font-semibold text-amber-100/65 truncate">${esc(row.name || 'Robot')}</div>`;
           } else if (row.name) {
             btn.className = `${base} bg-black/30 border-amber-500/15 taken`;
@@ -876,7 +877,7 @@
             Scene3D.syncDesertTiles({}, playersWithPresence);
             Scene3D.syncLegBetStacks(State.visualLegTiles);
             Scene3D.syncFinishPiles(0, 0);
-            Scene3D.syncPlayers(playersWithPresence, st.currentPlayerIdx, 'playing', {}, st.hostSid);
+            Scene3D.syncPlayers(playersWithPresence, st.currentPlayerIdx, 'playing', {}, st.hostSid, st.botDifficulty);
 
             State.lastAnimatedSeq = startEv.seq;
             afterStart.forEach((ev) => {
@@ -938,9 +939,9 @@
         Scene3D.syncLegBetStacks(State.visualLegTiles);
         Scene3D.syncFinishPiles(State.visualWinnerBets, State.visualLoserBets);
         if (State.visualPlayers.length) {
-          Scene3D.syncPlayers(State.visualPlayers, st.currentPlayerIdx, st.phase, State.visualDesertTiles, st.hostSid);
+          Scene3D.syncPlayers(State.visualPlayers, st.currentPlayerIdx, st.phase, State.visualDesertTiles, st.hostSid, st.botDifficulty);
         } else {
-          Scene3D.syncLobbySeats(st.seats || [], st.hostSid);
+          Scene3D.syncLobbySeats(st.seats || [], st.hostSid, st.botDifficulty);
         }
       }
 
@@ -1427,7 +1428,7 @@
         Scene3D.syncDesertTiles({}, []);
         Scene3D.syncRolledDice([]);
         Scene3D.syncTickets(5);
-        Scene3D.syncLobbySeats(st.seats, st.hostSid);
+        Scene3D.syncLobbySeats(st.seats, st.hostSid, st.botDifficulty);
 
         $('gate-subtitle').textContent = `${st.label || 'Table'} — Lobby`;
         $('lobby-table-name').textContent = st.label || 'Table seats';
@@ -1477,7 +1478,7 @@
               <span class="text-xs sm:text-sm text-sky-200 font-medium truncate">${esc(row.name || 'Robot')}</span>
               <span class="text-[10px] opacity-65 shrink-0">(${ch.name})</span>`;
             colRole.classList.add('text-sky-300/75');
-            colRole.textContent = '🤖 robot';
+            colRole.textContent = `🤖 ${botDifficultyLabel(st.botDifficulty)} bot`;
           } else if (row.sid) {
             el.classList.add('bg-amber-500/15', 'border-amber-400/25');
             colName.innerHTML = `<span class="w-1.5 h-1.5 rounded-full shrink-0 ${connected ? 'bg-emerald-400' : 'bg-rose-400'}"></span>

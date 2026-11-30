@@ -3,11 +3,9 @@ name = "camelup-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure Camel Up domain: commands, events, state, rules. No IO, no clock, no RNG."
+description = "Pure Camel Up domain: rules, deterministic event projection, EV bot AI, and hash chaining."
 
 [dependencies]
 serde = { workspace = true }
-thiserror = { workspace = true }
-
-[dev-dependencies]
 serde_json = { workspace = true }
+sha2 = "0.10"

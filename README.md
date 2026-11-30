@@ -1,146 +1,46 @@
-# Camel Up — Rust + GPUI, event-sourced, token-gated
+# Camel Up — Pure Rust + GPUI WebAssembly, Multi-Table Event-Sourced Live Table
 
-**Live:** https://apps.dymitruk.com/camelup/ — add `?token=<value from ~/.hermes/credentials/camelup-token>` on the first request; the server swaps it for an `HttpOnly` cookie and redirects to the clean URL.
+**Live:** https://apps.dymitruk.com/camelup/
 
-A playable **Camel Up (2nd edition)** for 2–8 players. The domain, the server and
-the board are all Rust:
+A consolidated, 100% pure-Rust **Camel Up (2nd edition)** tabletop app for 2–5 players (human + strategic EV AI bots, plus offline Solo / Pass-and-Play mode). Zero Node.js, zero Three.js, zero external CDN dependencies:
 
 | crate | what it is |
 |---|---|
-| `crates/core` | pure rules engine: `Command` → `validate` → `Event` → `apply` → `State`. No IO, no clock, no RNG. |
-| `crates/server` | axum server: append-only hash-chained JSONL event store, token gate, SSE, static wasm hosting. |
-| `crates/ui` | GPUI board (projected-3D pieces), shared by the wasm target and a native binary. |
-| `crates/web` | `wasm32-unknown-unknown` entry point + browser client (fetch + EventSource). |
+| `crates/core` | Pure deterministic rules engine + strategic EV Bot AI (`Action` → `validate` → `GameEvent` → `apply` → `State`), canonical JSON + SHA-256 hash chain. Zero IO, clock, or RNG. |
+| `crates/server` | Authoritative `axum` server: multi-table file-per-event hash-chained store with checkpoints, `scrypt` admin auth, signed cookies, per-table invite links (`CML-XXXX-XXXX`), presence heartbeats, host migration, lazy bots & turn timers, long polling + SSE, and static WASM hosting. |
+| `crates/ui` | Projected-3D GPUI board: swaying desert palms, 16-space responsive track + runoff, animated hops & Cheer/Boo callouts, end-of-leg & final scoring spotlight ceremonies (confetti & crumbling cookie), persistent scoreboard with rank-change indicators, live turn countdown, inline action trays, chronicle & rules drawers, and Admin History Replay scrubber. |
+| `crates/web` | `wasm32-unknown-unknown` entry point: GPUI browser boot, pure-Rust WebAudio procedural sound FX, pure-Rust QR SVG generator (`qrcode`), offline Solo / Pass-and-Play engine, multiplayer & admin client, and text-input overlays. |
 
-**The event log is the only durable truth.** Boot replays it; the server keeps no
-other state. Every dice result is chosen by the server and carried *inside* the
-event payload, so a replay always produces the same state.
+## Features
 
-## Quick start
+- **Multi-Table Host Admin Console**: First-run `scrypt` password setup, login with IP rate limiting (8 attempts / 10 min), create/delete tables with configurable seats (2–5), AI bots, link lifetime (TTL), and turn timer (0–600s), password rotation with session invalidation, and a protected hash-chained audit log (`important-events/`).
+- **Per-Table Invitation Links & QR Pop-Up**: `?t=CML-XXXX-XXXX` invite links with large pure-Rust SVG QR codes, token rotation, and token revocation.
+- **Character Picker & Live Lobby**: Live-synced seats (Explorer, Falcon, Cobra, Scribe, Pharaoh), multi-seat shared-screen pass-and-play, spectators, inline rename (lobby & in-game), seat revocation (converts to bot mid-game), Board Peek toggle, presence heartbeats (5s) with automatic host migration, and disconnected-player bot auto-play.
+- **Strategic EV Bot AI**: Exact tree enumeration (`<=3` rolls left) + Monte Carlo rollouts (`4–5` rolls left), counterfactual Cheer/Boo tile placement/moving/flipping, and full-race Monte Carlo finish card sniping.
+- **Non-Obscuring History Replay Scrubber**: Checkpoint-accelerated server-side replay (`/api/admin/replay?seq=`) with play/pause animation, sound FX, and event payload inspector.
+- **Offline Solo & Pass-and-Play**: Runs the exact Rust rules engine & EV Bot AI locally in WASM with zero server needed.
+
+## Build & Run
 
 ```bash
-# 1. token (fail-closed: the server refuses to start without one)
-mkdir -p ~/.hermes/credentials
-openssl rand -hex 24 > ~/.hermes/credentials/camelup-token
-chmod 600 ~/.hermes/credentials/camelup-token
-
-# 2. build the board and the server
-./scripts/build-wasm.sh            # -> dist/camelup.js, dist/camelup_bg.wasm, dist/index.html, debug.html
+# 1. Build GPUI WASM bundle + release server binary
+./scripts/build-wasm.sh
 cargo build --release -p camelup-server
 
-# 3. run
+# 2. Run locally
+CAMELUP_ADDR=127.0.0.1:8099 \
 CAMELUP_DATA=~/.local/share/camelup \
 CAMELUP_DIST=$PWD/dist \
-CAMELUP_TOKEN_FILE=~/.hermes/credentials/camelup-token \
-./target/release/camelup-server   # 127.0.0.1:8099
+CAMELUP_PASSWORD_FILE=~/.hermes/credentials/camelup-v2-admin-password \
+./target/release/camelup-server
 ```
-
-`cargo run -p camelup-server` does the same thing with the same environment
-variables. On this box the app is installed as a systemd unit
-(`CAMELUP_ADDR=127.0.0.1:8099`, `CAMELUP_DATA=/var/lib/camelup`,
-`CAMELUP_DIST=/opt/camelup/dist`). Deployment assets live **outside this repo**,
-in `~/deploy/camelup/` (service unit, nginx `/camelup/` location, `install.sh`,
-and `DEPLOY.md`).
-
-Token resolution order: `CAMELUP_TOKEN` env var, then `$CAMELUP_TOKEN_FILE`
-(default `~/.hermes/credentials/camelup-token`). A missing, unreadable or
-shorter-than-16-byte token is a hard `exit(1)` — there is no unauthenticated
-mode. Open `http://127.0.0.1:8099/?token=<token>`; the server answers `302` to
-`/` with an `HttpOnly; SameSite=Strict; Secure` cookie, so the token never stays
-in the address bar. Without a valid token (`?token=` or cookie) **every** route
-returns `401` — static assets, API, SSE and `/api/health` included.
 
 ## Tests
 
 ```bash
-cargo test -p camelup-core     # rules edge cases + golden replay (deterministic)
-cargo test -p camelup-server   # token matrix, hash chain, restart replay, SSE
-./verify/run-all.sh            # end-to-end acceptance: curl gate, full race,
-                               # restart replay equality, browser screenshots
+cargo test --workspace
 ```
 
-`./verify/run-all.sh` expects a running server on `127.0.0.1:8099`; it empties
-the room by moving the log aside (never deleting it), restarts the process with
-SIGTERM (the unit's `Restart=always` brings it back), and writes every proof to
-`verify/outputs/`. See `verify/ARTIFACTS.md` for the file-by-file inventory.
+## Deployment
 
-The golden replay fixture lives in `crates/core/tests/fixtures/`: a 90-event log
-and the exact state it folds to. Regenerate with
-`CAMELUP_WRITE_FIXTURE=1 cargo test -p camelup-core --test golden_replay`.
-
-## Event log format
-
-One JSONL file per room (`$CAMELUP_DATA/rooms/<room>.jsonl`), append-only,
-`fsync`ed, never rewritten or compacted:
-
-```json
-{"seq":7,"ts":1795858900123,"actor":"p1","prev_hash":"<64 hex>","hash":"<64 hex>","event":{"type":"die_revealed","die":{"die":"racing","color":"blue"},"value":2}}
-```
-
-`hash = sha256(prev_hash || canonical_json({seq,ts,actor,event}))`, and the first
-line chains from 64 zeros — tampering with any line breaks the chain and the
-server refuses to serve that room rather than guessing. `GET /api/events` exposes
-the chain; `verify/check-chain.sh events.json` re-checks it with nothing but
-`jq` + `sha256sum`. `GET /api/replay` re-folds the log from disk so a client can
-compare it with the live state.
-
-## Replay
-
-Replay is `camelup_core::replay(room, events)` — fold `apply` over the log. The
-same function runs at boot, behind `/api/replay`, and in the tests; a test asserts
-that incremental folding and a fresh replay serialise byte-identically. The
-acceptance run restarts the server on the same `CAMELUP_DATA` and compares
-`/api/state` byte-for-byte with the pre-restart response.
-
-## HTTP API (summary)
-
-All routes accept `?room=<id>`; the default room is `camelup`. Every route needs
-the token (query or cookie).
-
-| Method | Path | Purpose |
-|---|---|---|
-| GET | `/` | `index.html`; `?token=` sets the cookie and `302`s to the token-free URL |
-| GET | `/camelup.js`, `/camelup_bg.wasm`, `/debug.html` | static wasm bundle (`application/wasm` for the binary) |
-| GET | `/api/state` | `{room, seq, state}` — the folded game state |
-| GET | `/api/events?since=N` | `{room, events, state}` — stored events with `prev_hash`/`hash` |
-| GET | `/api/stream?since=N` | SSE: `hello`, replay, then live `event` frames + 15 s keep-alives |
-| GET | `/api/replay` | `{seq, state, verified:true}` — re-folded from disk |
-| POST | `/api/command` | `{room, player_id, command}` → `{events, state}`; `200`, `400`, `409` |
-| GET | `/api/health` | `{ok:true}` |
-
-Commands are tagged by `type`: `join`, `start`, `take_leg_ticket`, `place_spectator`,
-`take_pyramid_ticket`, `bet_overall`. The server fills `start` dice and the
-`take_pyramid_ticket` die/value itself. The full contract is `docs/API.md`.
-
-## Layout
-
-```
-crates/core    domain + tests/fixtures
-crates/server  app.rs (router, token gate), store.rs (JSONL + hash chain), sse.rs, config.rs, token.rs
-crates/ui      lib.rs (board), art.rs (projected-3D pieces)
-crates/web     lib.rs (GPUI wasm entry), client.rs (fetch + SSE), lobby.rs
-web/           index.html boot page, debug.html event feed
-verify/        acceptance scripts, browser evidence, outputs/, ARTIFACTS.md
-reference/     photos of the physical components the pieces were matched to
-docs/          RULES.md (rulebook distilled), API.md (contract)
-```
-
-## Known limitations
-
-* Betting partnerships (6+ players in the physical game) are not implemented.
-* Money is a single integer per player; the bank is infinite and play is clamped
-  at 0 EP, exactly like the rulebook's "you cannot drop below 0".
-* Player identity is a random id in `localStorage`; there is no per-player login
-  beyond the shared room token.
-* GPUI's web backend tries WebGPU, then falls back to WebGL2. Headless CI needs
-  `--enable-unsafe-swiftshader`; a normal desktop browser needs nothing.
-* `?no_sse=1` disables the event stream — a debug aid for automated screenshots.
-* At 390 px the 16-space track and the standings strip overflow to the right and
-  are clipped (the rest of the page scrolls). Desktop 1440×900 is unaffected.
-  This is a `crates/ui` layout issue, tracked on the board card.
-* The GPUI wasm backend renders at `devicePixelRatio = 2` as a 2× zoomed board
-  (gpui-pre-web limitation), so screenshots are captured at DPR 1.
-* `/favicon.ico` is not shipped: browsers log one `404` console error per load.
-* Spectator tiles pay their owner 1 EP mid-leg (`CamelMoved.spectator_owner`);
-  those credits are not part of a `LegScored` delta, so a ledger check must add
-  them explicitly (the acceptance race prints both forms).
+This repo is **source only**. Deployment assets live outside this repo in `~/deploy/camelup/` (`camelup.service`, `nginx-camelup.conf`, `install.sh`, `DEPLOY.md`).

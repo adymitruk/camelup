@@ -1,13 +1,11 @@
-//! Browser entry point. `wasm-bindgen`'s `start` hook runs when the JS glue
-//! calls `init()`.
-//!
-//! The web platform starts with an empty font database and initialises graphics
-//! asynchronously: `run_embedded` returns a handle immediately, and the launch
-//! closure runs only after WebGPU/WebGL2 is ready. The handle must be kept alive
-//! for the lifetime of the page, hence the thread-local.
+//! Pure-Rust WASM entry point: boots GPUI on WebGPU/WebGL2, mounts `Board`,
+//! and connects the multiplayer + admin + replay + solo + audio + QR client.
 
+mod audio;
 mod client;
-mod lobby;
+mod overlays;
+mod qr;
+mod solo;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -40,8 +38,6 @@ pub fn start() -> Result<(), JsValue> {
         .with_http_client(Arc::new(http_client));
 
     let handle = app.run_embedded(|cx| {
-        // The web text system has no fonts until we install them. Do it before
-        // the first window so the first frame can measure text.
         if let Err(error) = cx.text_system().add_fonts(vec![
             Cow::Borrowed(FONT_REGULAR),
             Cow::Borrowed(FONT_BOLD),
@@ -49,18 +45,14 @@ pub fn start() -> Result<(), JsValue> {
             log::error!("failed to install bundled fonts: {error}");
         }
 
-        let (player_id, name) = client::identity();
-        let state = camelup_core::State::new(client::ROOM);
-        let board = cx.new(|_cx| camelup_ui::Board::new(state, client::command_sink()));
-        board.update(cx, |board, cx| {
-            board.set_local_player(Some(player_id.clone()), cx)
+        let board = cx.new(|_cx| {
+            camelup_ui::Board::new(camelup_ui::demo_state(), client::intent_sink())
         });
-
         let weak_board = board.downgrade();
-        let client = client::Client::new(cx.to_async(), weak_board, player_id, name);
+        let client = client::Client::new(cx.to_async(), weak_board);
 
         cx.open_window(WindowOptions::default(), |_window, _cx| board)
-            .expect("failed to open the board window");
+            .expect("failed to open the Camel Up GPUI window");
 
         client::install(client);
     });

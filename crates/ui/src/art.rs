@@ -6,7 +6,7 @@
 //!
 //! Everything here is vector: no image assets are shipped in the wasm bundle.
 
-use camelup_core::{Camel, CamelColor, CrazyColor};
+use camelup_core::{CamelColor, CamelId, CrazyColor};
 use gpui::{
     point, px, quad, BorderStyle, Bounds, Corners, Edges, Hsla, PathBuilder, Pixels, Point, Window,
 };
@@ -437,10 +437,15 @@ pub enum CamelLook {
 }
 
 impl CamelLook {
-    pub fn of(camel: Camel) -> Self {
+    pub fn of(camel: CamelId) -> Self {
         match camel {
-            Camel::Racing { color } => CamelLook::Racing(color),
-            Camel::Crazy { color } => CamelLook::Crazy(color),
+            CamelId::Blue => CamelLook::Racing(CamelColor::Blue),
+            CamelId::Green => CamelLook::Racing(CamelColor::Green),
+            CamelId::Yellow => CamelLook::Racing(CamelColor::Yellow),
+            CamelId::Purple => CamelLook::Racing(CamelColor::Purple),
+            CamelId::Red => CamelLook::Racing(CamelColor::Red),
+            CamelId::Black => CamelLook::Crazy(CrazyColor::Black),
+            CamelId::White => CamelLook::Crazy(CrazyColor::White),
         }
     }
 
@@ -625,7 +630,7 @@ pub fn paint_camel(pen: Pen, window: &mut Window, look: CamelLook, layer: usize)
 
 /// Paint a whole stack (bottom→top = slice order). Each camel draws its own
 /// cast shadow, so the tower reads as stacked pieces rather than one blob.
-pub fn paint_stack(pen: Pen, window: &mut Window, stack: &[Camel]) {
+pub fn paint_stack(pen: Pen, window: &mut Window, stack: &[CamelId]) {
     for (index, camel) in stack.iter().enumerate() {
         paint_camel(pen, window, CamelLook::of(*camel), index);
     }
@@ -1149,4 +1154,115 @@ pub fn paint_board_background(pen: Pen, window: &mut Window) {
         },
         hsla_of(SAND, 0.60),
     );
+}
+
+/// Swaying desert palm tree (animated by `sway` in `-1.0..1.0`).
+pub fn paint_palm_tree(pen: Pen, window: &mut Window, sway: f32) {
+    let bend = sway * 7.5;
+    // Trunk
+    pen.shape(
+        window,
+        PathBuilder::fill(),
+        |b, pen| {
+            b.move_to(pen.p(44.0, 96.0));
+            b.line_to(pen.p(56.0, 96.0));
+            b.curve_to(pen.p(53.0 + bend, 42.0), pen.p(55.0 + bend * 0.4, 68.0));
+            b.line_to(pen.p(47.0 + bend, 42.0));
+            b.curve_to(pen.p(44.0, 96.0), pen.p(47.0 + bend * 0.4, 68.0));
+            b.close();
+        },
+        tone(0x7C4E28),
+    );
+    // Fronds radiating from crown
+    let cx = 50.0 + bend;
+    let cy = 42.0;
+    let fronds: [(f32, f32, f32, f32, u32); 5] = [
+        (cx - 32.0, cy + 12.0, cx - 18.0, cy - 14.0, JUNGLE),
+        (cx - 22.0, cy - 18.0, cx - 12.0, cy - 22.0, JUNGLE_LIGHT),
+        (cx + 4.0 + bend * 0.3, cy - 26.0, cx + 2.0, cy - 16.0, JUNGLE_LIGHT),
+        (cx + 28.0 + bend * 0.4, cy - 10.0, cx + 18.0, cy - 20.0, JUNGLE),
+        (cx + 32.0 + bend * 0.3, cy + 14.0, cx + 22.0, cy - 4.0, JUNGLE_DARK),
+    ];
+    for (tx, ty, kx, ky, col) in fronds {
+        pen.shape(
+            window,
+            PathBuilder::fill(),
+            |b, pen| {
+                b.move_to(pen.p(cx, cy));
+                b.curve_to(pen.p(tx, ty), pen.p(kx, ky));
+                b.curve_to(pen.p(cx, cy + 5.0), pen.p(kx + 2.0, ky + 8.0));
+                b.close();
+            },
+            tone(col),
+        );
+    }
+    // Coconuts
+    pen.ellipse(window, cx - 2.5, cy + 4.0, 2.5, 2.5, tone(0x523117));
+    pen.ellipse(window, cx + 2.5, cy + 4.5, 2.5, 2.5, tone(0x422610));
+}
+
+/// Upward festive confetti burst (`phase` in `0.0..1.0`).
+pub fn paint_confetti(pen: Pen, window: &mut Window, phase: f32) {
+    const COLORS: [u32; 6] = [0xFACC15, 0x38BDF8, 0x34D399, 0xF472B6, 0xF97316, 0xA78BFA];
+    let alpha = (1.0 - phase * 0.85).clamp(0.0, 1.0);
+    for i in 0..18 {
+        let f = i as f32;
+        let angle = -2.6 + (f / 17.0) * 2.1;
+        let speed = 28.0 + ((i * 37) % 34) as f32;
+        let x = 50.0 + angle.cos() * speed * phase * 1.1;
+        let y = 82.0 + angle.sin() * speed * phase + 24.0 * phase * phase;
+        let col = COLORS[i % COLORS.len()];
+        let w = 3.2 + (i % 3) as f32 * 0.9;
+        let h = 2.0 + ((i + 1) % 3) as f32 * 0.8;
+        pen.rrect(window, x, y, w, h, 0.8, hsla_of(col, alpha));
+    }
+}
+
+/// Wobbling & shattering chocolate-chip cookie for missed/negative bets (`phase` in `0.0..1.0`).
+pub fn paint_crumbling_cookie(pen: Pen, window: &mut Window, phase: f32) {
+    let alpha = (1.0 - (phase - 0.55).max(0.0) * 2.0).clamp(0.0, 1.0);
+    if phase < 0.35 {
+        let wobble = (phase * 45.0).sin() * 4.0;
+        let cx = 50.0 + wobble;
+        pen.ellipse(window, cx, 50.0, 26.0, 26.0, hsla_of(0xC68A4B, alpha));
+        pen.ellipse_ring(window, cx, 50.0, 26.0, 26.0, 2.5, hsla_of(0x7C4A1D, alpha));
+        for &(dx, dy) in &[(-9.0, -7.0), (8.0, -5.0), (-4.0, 9.0), (10.0, 8.0), (0.0, -1.0)] {
+            pen.ellipse(window, cx + dx, 50.0 + dy, 3.2, 2.8, hsla_of(0x3B2110, alpha));
+        }
+    } else {
+        let t = (phase - 0.35) / 0.65;
+        let shards: [(f32, f32, f32, f32, f32); 6] = [
+            (-10.0, -8.0, -28.0, -18.0, 9.0),
+            (10.0, -8.0, 26.0, -14.0, 8.5),
+            (-12.0, 6.0, -32.0, 18.0, 8.0),
+            (12.0, 8.0, 30.0, 22.0, 8.0),
+            (0.0, -12.0, -6.0, -28.0, 6.5),
+            (2.0, 12.0, 8.0, 30.0, 6.5),
+        ];
+        for (sx, sy, vx, vy, r) in shards {
+            let x = 50.0 + sx + vx * t;
+            let y = 50.0 + sy + vy * t + 26.0 * t * t;
+            let sr = r * (1.0 - t * 0.45);
+            pen.ellipse(window, x, y, sr, sr * 0.85, hsla_of(0xB87A3C, alpha));
+            pen.ellipse(window, x + 1.5, y - 1.0, 1.8, 1.5, hsla_of(0x3B2110, alpha));
+        }
+    }
+}
+
+/// Golden host crown badge.
+pub fn paint_crown(pen: Pen, window: &mut Window) {
+    pen.poly(
+        window,
+        &[
+            (14.0, 78.0),
+            (86.0, 78.0),
+            (90.0, 32.0),
+            (68.0, 52.0),
+            (50.0, 20.0),
+            (32.0, 52.0),
+            (10.0, 32.0),
+        ],
+        tone(0xF5B942),
+    );
+    pen.rrect(window, 14.0, 78.0, 72.0, 10.0, 3.0, tone(0xC48A1E));
 }

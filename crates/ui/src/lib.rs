@@ -1,32 +1,33 @@
-//! Camel Up board rendered with GPUI. This crate is platform-agnostic: the wasm
-//! crate and (optionally) a native binary both mount [`Board`].
+//! Camel Up pure-Rust GPUI board view (WASM + native).
 //!
-//! The view never mutates game state optimistically. It renders the last state
-//! folded from the server's event log; commands go over HTTP and the resulting
-//! events come back through the event stream. Widgets only emit commands through
-//! the [`CommandSink`] passed to [`Board::new`].
+//! Renders the complete tabletop experience: projected-3D pieces, animated
+//! palm trees, hop/tile-hit animations, end-of-leg & final spotlight ceremonies
+//! with confetti & crumbling cookies, persistent scoreboard with rank-change
+//! indicators, live turn countdown, inline action trays, rules/chronicle
+//! drawers, and the non-obscuring Admin History Replay scrubber.
 
 pub mod art;
 pub mod logic;
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use camelup_core::{
-    Camel, CamelColor, Command, CrazyColor, Die, OverallKind, Phase, State, TRACK_SPACES,
+    character_of, valid_desert_spaces, Action, BetType, CamelColor, CamelId, DesertTileType,
+    DieType, FinalBetBreakdown, LegBreakdownItem, LegPlayerBreakdown, Phase, Player, State,
+    TRACK_SPACES,
 };
 use gpui::{
-    canvas, div, linear_color_stop, linear_gradient, px, rgb, AnyElement, Bounds, ClickEvent,
-    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
+    canvas, div, linear_color_stop, linear_gradient, px, rgb, AnyElement, ClickEvent, Context, Div,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Window,
 };
 
 pub use art::{camel_color, camel_name, crazy_color, crazy_name};
-pub use logic::demo_state;
+pub use logic::{demo_state, format_countdown, phase_name};
 
 pub const FONT_FAMILY: &str = "DejaVu Sans";
 
-/// Tiny fluent conditional helper (gpui's own `FluentBuilder` lives behind a
-/// prelude path this crate does not import).
 trait When: Sized {
     fn when(self, condition: bool, then: impl FnOnce(Self) -> Self) -> Self {
         if condition {
@@ -35,2098 +36,2306 @@ trait When: Sized {
             self
         }
     }
-
-    fn when_some<T>(self, option: Option<T>, then: impl FnOnce(Self, T) -> Self) -> Self {
-        match option {
-            Some(value) => then(self, value),
-            None => self,
-        }
-    }
 }
-
 impl<T> When for T {}
 
-/// Commands leave the board through this sink; the wasm client wires it to its
-/// HTTP `POST /api/command` call.
-pub type CommandSink = Rc<dyn Fn(Command)>;
-
-pub fn describe_phase(phase: Phase) -> &'static str {
-    logic::phase_name(phase)
+/// Every user interaction leaving the GPUI board goes through this sink.
+#[derive(Debug, Clone)]
+pub enum UiIntent {
+    GameAction(Action),
+    ResetRound,
+    OpenAdmin,
+    OpenQr,
+    OpenLobby,
+    RequestRename { seat: usize, current_name: String },
+    ToggleSound,
+    EnterSolo,
+    ExitSolo,
+    ReplaySeek(u64),
+    ReplayStep(i64),
+    ReplayPlayToggle,
+    ReplayExit,
 }
 
-// ---------------------------------------------------------------------------
-// sizes
-// ---------------------------------------------------------------------------
+pub type UiSink = Rc<dyn Fn(UiIntent)>;
 
-#[derive(Clone, Copy)]
-struct Sizes {
-    compact: bool,
-    space_w: f32,
-    space_h: f32,
-    gate_w: f32,
-    rail_w: f32,
-    side_w: f32,
-    pad: f32,
+#[derive(Debug, Clone, Default)]
+pub struct YouMeta {
+    pub sid: Option<String>,
+    pub is_admin: bool,
+    pub spectating: bool,
+    pub is_host: bool,
+    pub is_player: bool,
+    pub is_current: bool,
+    pub seat: Option<usize>,
+    pub my_seats: Vec<usize>,
 }
 
-impl Sizes {
-    fn for_viewport(compact: bool) -> Self {
-        if compact {
-            Sizes {
-                compact,
-                space_w: 42.0,
-                space_h: 100.0,
-                gate_w: 36.0,
-                rail_w: 0.0,
-                side_w: 0.0,
-                pad: 10.0,
-            }
-        } else {
-            Sizes {
-                compact,
-                space_w: 45.0,
-                space_h: 122.0,
-                gate_w: 44.0,
-                rail_w: 214.0,
-                side_w: 306.0,
-                pad: 14.0,
-            }
-        }
-    }
-
-    fn label_h(&self) -> f32 {
-        if self.compact {
-            20.0
-        } else {
-            22.0
-        }
-    }
-
-    fn radius(&self) -> f32 {
-        12.0
-    }
+#[derive(Debug, Clone, Default)]
+pub struct BoardMeta {
+    pub table_id: Option<String>,
+    pub label: String,
+    pub seq: u64,
+    pub share_token: Option<String>,
+    pub turn_deadline_ms: Option<u64>,
+    pub you: YouMeta,
+    pub connected_sids: HashSet<String>,
+    pub sound_enabled: bool,
+    pub solo_mode: bool,
+    pub peeking: bool,
 }
 
-// ---------------------------------------------------------------------------
-// board
-// ---------------------------------------------------------------------------
+#[derive(Debug, Clone, Default)]
+pub struct ReplayHudState {
+    pub table_id: String,
+    pub label: String,
+    pub seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub pruned_before: u64,
+    pub checkpoints: Vec<u64>,
+    pub playing: bool,
+    pub event_type: String,
+    pub event_actor: String,
+    pub event_payload_pretty: String,
+    pub show_inspector: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionTray {
+    None,
+    LegBet,
+    DesertTile,
+    RaceBet,
+}
+
+#[derive(Debug, Clone)]
+struct MoveAnim {
+    started_ms: f64,
+    camel_id: CamelId,
+    path: Vec<i32>,
+    tile_callout: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum CeremonySlide {
+    Leg {
+        leg: u32,
+        player_name: String,
+        seat: usize,
+        items: Vec<String>,
+        net: i64,
+    },
+    FinalBet {
+        bet_type: BetType,
+        player_name: String,
+        seat: usize,
+        camel: CamelColor,
+        correct: bool,
+        delta: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CeremonyAnim {
+    slides: Vec<CeremonySlide>,
+    started_ms: f64,
+    per_slide_ms: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RankFlash {
+    delta: i32, // positive = moved up
+    expires_ms: f64,
+}
 
 pub struct Board {
     pub state: State,
+    pub meta: BoardMeta,
     pub status: String,
-    on_command: CommandSink,
-    /// Rolling tail of human-readable happenings, derived by diffing states.
-    log: Vec<String>,
-    /// The player this screen belongs to. `None` follows the current player,
-    /// which keeps the board usable as a hot-seat table.
-    local_player: Option<String>,
-    /// `Some(boo)` while the spectator tile is armed and waiting for a space.
-    spectator_armed: Option<bool>,
+    pub replay: Option<ReplayHudState>,
+    on_intent: UiSink,
+    tray: ActionTray,
+    tile_side: DesertTileType,
+    bet_type: BetType,
+    show_chronicle: bool,
+    show_rules: bool,
+    show_scoreboard_mobile: bool,
+    now_ms: f64,
+    last_move_id: u64,
+    move_anim: Option<MoveAnim>,
+    ceremony: Option<CeremonyAnim>,
+    prev_ranks: HashMap<String, usize>,
+    rank_flashes: HashMap<String, RankFlash>,
 }
 
 impl Board {
-    /// Primary constructor: render `state` and send every action to `on_command`.
-    pub fn new(state: State, on_command: CommandSink) -> Self {
-        let log = logic::seed_log(&state);
+    pub fn new(state: State, on_intent: UiSink) -> Self {
+        let last_move_id = state.last_move.as_ref().map(|m| m.id).unwrap_or(0);
         Board {
             state,
-            status: "waiting for the event log…".to_string(),
-            on_command,
-            log,
-            local_player: None,
-            spectator_armed: None,
+            meta: BoardMeta {
+                sound_enabled: true,
+                ..Default::default()
+            },
+            status: "ready".to_string(),
+            replay: None,
+            on_intent,
+            tray: ActionTray::None,
+            tile_side: DesertTileType::Oasis,
+            bet_type: BetType::Winner,
+            show_chronicle: false,
+            show_rules: false,
+            show_scoreboard_mobile: false,
+            now_ms: 0.0,
+            last_move_id,
+            move_anim: None,
+            ceremony: None,
+            prev_ranks: HashMap::new(),
+            rank_flashes: HashMap::new(),
         }
     }
 
-    /// Convenience constructor for previews and native harnesses: renders the
-    /// state but swallows commands.
     pub fn standalone(state: State) -> Self {
         Board::new(state, Rc::new(|_| {}))
     }
 
-    /// Replace the rendered state (comes from the event stream / REST snapshot).
-    pub fn apply_state(&mut self, state: State, cx: &mut Context<Self>) {
-        let mut fresh = logic::describe_changes(&self.state, &state);
-        if fresh.is_empty() && self.log.is_empty() {
-            fresh = logic::seed_log(&state);
+    pub fn tick(&mut self, now_ms: f64, cx: &mut Context<Self>) {
+        self.now_ms = now_ms;
+        // Expire finished move animation
+        if let Some(ref anim) = self.move_anim {
+            let dur = (anim.path.len().max(2) as f64) * 320.0 + 900.0;
+            if now_ms - anim.started_ms > dur {
+                self.move_anim = None;
+            }
         }
-        self.log.append(&mut fresh);
-        let excess = self.log.len().saturating_sub(40);
-        if excess > 0 {
-            self.log.drain(..excess);
+        // Expire finished ceremony
+        if let Some(ref cer) = self.ceremony {
+            let total = (cer.slides.len() as f64) * cer.per_slide_ms;
+            if now_ms - cer.started_ms > total {
+                self.ceremony = None;
+            }
         }
-        self.spectator_armed = None;
-        self.state = state;
+        self.rank_flashes.retain(|_, f| f.expires_ms > now_ms);
         cx.notify();
     }
 
-    /// Free-text status line (connection state, errors from the server, …).
+    pub fn apply_update(&mut self, state: State, meta: BoardMeta, cx: &mut Context<Self>) {
+        // Detect new move for animation
+        let new_move_id = state.last_move.as_ref().map(|m| m.id).unwrap_or(0);
+        if new_move_id > self.last_move_id {
+            if let Some(ref lm) = state.last_move {
+                let tile_callout = lm.tile_hit.as_ref().map(|hit| match hit.tile_type {
+                    DesertTileType::Oasis => format!("📣 CHEER! {} +1💰", hit.owner_name),
+                    DesertTileType::Mirage => format!("👎 BOO! {} +1💰", hit.owner_name),
+                });
+                self.move_anim = Some(MoveAnim {
+                    started_ms: self.now_ms,
+                    camel_id: lm.camel_id,
+                    path: lm.path.clone(),
+                    tile_callout,
+                });
+            }
+        }
+        self.last_move_id = new_move_id;
+
+        // Detect leaderboard rank changes
+        if !state.players.is_empty() {
+            let new_ranks = compute_player_ranks(&state.players);
+            if !self.prev_ranks.is_empty() {
+                for (pid, &new_r) in &new_ranks {
+                    if let Some(&old_r) = self.prev_ranks.get(pid) {
+                        if old_r != new_r {
+                            let delta = (old_r as i32) - (new_r as i32);
+                            self.rank_flashes.insert(
+                                pid.clone(),
+                                RankFlash {
+                                    delta,
+                                    expires_ms: self.now_ms + 4500.0,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            self.prev_ranks = new_ranks;
+        }
+
+        // Detect new leg scored ceremony
+        if state.leg_results.len() > self.state.leg_results.len() {
+            if let Some(lr) = state.leg_results.last() {
+                let slides = build_leg_slides(lr.leg, &lr.breakdown);
+                if !slides.is_empty() {
+                    self.ceremony = Some(CeremonyAnim {
+                        slides,
+                        started_ms: self.now_ms,
+                        per_slide_ms: 2100.0,
+                    });
+                }
+            }
+        }
+
+        // Close tray if it's no longer our turn
+        if !meta.you.is_current {
+            self.tray = ActionTray::None;
+        }
+
+        self.state = state;
+        self.meta = meta;
+        cx.notify();
+    }
+
+    pub fn trigger_final_ceremony(&mut self, breakdown: &[FinalBetBreakdown], cx: &mut Context<Self>) {
+        if breakdown.is_empty() {
+            return;
+        }
+        let slides: Vec<CeremonySlide> = breakdown
+            .iter()
+            .map(|b| CeremonySlide::FinalBet {
+                bet_type: b.bet_type,
+                player_name: b.name.clone(),
+                seat: b.seat,
+                camel: b.camel_id,
+                correct: b.correct,
+                delta: b.delta,
+            })
+            .collect();
+        self.ceremony = Some(CeremonyAnim {
+            slides,
+            started_ms: self.now_ms,
+            per_slide_ms: 1900.0,
+        });
+        cx.notify();
+    }
+
+    pub fn set_replay(&mut self, replay: Option<ReplayHudState>, state: Option<State>, cx: &mut Context<Self>) {
+        self.replay = replay;
+        if let Some(st) = state {
+            self.state = st;
+        }
+        self.tray = ActionTray::None;
+        cx.notify();
+    }
+
     pub fn set_status(&mut self, status: String, cx: &mut Context<Self>) {
         self.status = status;
         cx.notify();
     }
 
-    /// Pin the board to a particular player (their hand, their turn highlight).
-    /// Passing `None` follows whoever is on turn.
-    pub fn set_local_player(&mut self, player_id: Option<String>, cx: &mut Context<Self>) {
-        self.local_player = player_id;
+    pub fn set_sound(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.meta.sound_enabled = enabled;
         cx.notify();
     }
 
-    pub fn state(&self) -> &State {
-        &self.state
+    fn emit(&self, intent: UiIntent) {
+        (self.on_intent)(intent);
     }
 
-    fn me(&self) -> Option<&camelup_core::Player> {
-        match self.local_player.as_deref() {
-            Some(id) => self.state.player(id).or_else(|| self.state.current()),
-            None => self.state.current(),
-        }
+    fn can_act(&self) -> bool {
+        self.replay.is_none()
+            && self.state.phase == Phase::Playing
+            && !self.state.game_over
+            && !self.state.race_finished
+            && self.meta.you.is_current
+            && self
+                .state
+                .current_player()
+                .map(|p| !p.is_ai)
+                .unwrap_or(false)
     }
 
-    fn me_id(&self) -> Option<String> {
-        self.me().map(|p| p.id.clone())
+    fn active_player(&self) -> Option<&Player> {
+        self.state.current_player()
     }
 
-    fn is_my_turn(&self) -> bool {
-        logic::is_turn(&self.state, self.me_id().as_deref())
-    }
-
-    fn fire(&mut self, command: Command, cx: &mut Context<Self>) {
-        let label = logic::command_label(&command);
-        (self.on_command)(command);
-        self.status = format!("sent: {label}");
-        self.log.push(format!("→ {label}"));
-        let excess = self.log.len().saturating_sub(40);
-        if excess > 0 {
-            self.log.drain(..excess);
-        }
-        self.spectator_armed = None;
-        cx.notify();
-    }
-
-    fn arm_spectator(&mut self, boo: bool, cx: &mut Context<Self>) {
-        if self.spectator_armed == Some(boo) {
-            self.spectator_armed = None;
+    fn my_active_pid(&self) -> Option<String> {
+        if self.can_act() {
+            self.active_player().map(|p| p.id.clone())
         } else {
-            self.spectator_armed = Some(boo);
+            self.meta.you.sid.as_deref().and_then(|sid| {
+                self.state
+                    .players
+                    .iter()
+                    .find(|p| p.sid == sid)
+                    .map(|p| p.id.clone())
+            })
         }
-        cx.notify();
+    }
+
+    fn my_placed_tile(&self) -> Option<(usize, DesertTileType)> {
+        let pid = self.my_active_pid()?;
+        self.state
+            .desert_tiles
+            .iter()
+            .find(|(_, t)| t.player_id == pid)
+            .map(|(&sp, t)| (sp, t.tile_type))
+    }
+
+    fn valid_tile_spaces(&self) -> Vec<usize> {
+        match self.my_active_pid() {
+            Some(pid) => valid_desert_spaces(&self.state, &pid),
+            None => Vec::new(),
+        }
+    }
+
+    fn active_hop_space(&self) -> Option<(i32, CamelId)> {
+        let anim = self.move_anim.as_ref()?;
+        if anim.path.is_empty() {
+            return None;
+        }
+        let elapsed = (self.now_ms - anim.started_ms).max(0.0);
+        let idx = ((elapsed / 320.0) as usize).min(anim.path.len() - 1);
+        Some((anim.path[idx], anim.camel_id))
+    }
+
+    fn pyramid_shake_glow(&self) -> f32 {
+        if let Some(ref anim) = self.move_anim {
+            let elapsed = self.now_ms - anim.started_ms;
+            if elapsed < 500.0 {
+                return 0.75 + 0.25 * ((elapsed * 0.04).sin() as f32).abs();
+            }
+        }
+        if self.can_act() {
+            0.35 + 0.25 * ((self.now_ms * 0.004).sin() as f32 + 1.0) * 0.5
+        } else {
+            0.0
+        }
     }
 }
 
+fn compute_player_ranks(players: &[Player]) -> HashMap<String, usize> {
+    let mut sorted: Vec<(&String, i64)> = players.iter().map(|p| (&p.id, p.coins)).collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut out = HashMap::new();
+    let mut rank = 0usize;
+    let mut prev = None;
+    for (i, (id, coins)) in sorted.into_iter().enumerate() {
+        if prev != Some(coins) {
+            rank = i + 1;
+            prev = Some(coins);
+        }
+        out.insert(id.clone(), rank);
+    }
+    out
+}
+
+fn build_leg_slides(leg: u32, breakdown: &[LegPlayerBreakdown]) -> Vec<CeremonySlide> {
+    breakdown
+        .iter()
+        .map(|row| {
+            let mut items = Vec::new();
+            for item in &row.items {
+                match item {
+                    LegBreakdownItem::Ticket { count, label, .. } => {
+                        items.push(format!("🎟 {count}× ({label})"));
+                    }
+                    LegBreakdownItem::LegBet {
+                        camel_id,
+                        value,
+                        label,
+                        ..
+                    } => {
+                        items.push(format!("{} {value} ({label})", camel_id.name()));
+                    }
+                }
+            }
+            if let Some(ref dt) = row.desert_tile {
+                let kind = match dt.tile_type {
+                    DesertTileType::Oasis => "📣 Cheer",
+                    DesertTileType::Mirage => "👎 Boo",
+                };
+                items.push(format!("{kind} S{} returned", dt.space_idx + 1));
+            }
+            CeremonySlide::Leg {
+                leg,
+                player_name: row.name.clone(),
+                seat: row.seat,
+                items,
+                net: row.net,
+            }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
-// small building blocks
+// Render helpers
 // ---------------------------------------------------------------------------
 
-fn player_accent(index: usize) -> u32 {
-    const PALETTE: [u32; 8] = [
-        0xCF6A3E, 0x3E8F7C, 0x8C6BB1, 0xD1A03C, 0x4E7BC7, 0xB45A7A, 0x6D8B3B, 0x8A6A4F,
-    ];
-    PALETTE[index % PALETTE.len()]
+fn hsla(hex: u32, alpha: f32) -> Hsla {
+    art::hsla_of(hex, alpha)
 }
 
 fn panel(radius: f32) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .p(px(10.))
-        .flex_shrink_0()
+        .gap(px(6.))
+        .p(px(8.))
         .rounded(px(radius))
-        .bg(hsla_of(art::TABLE_WARM, 0.92))
+        .bg(hsla(art::TABLE_WARM, 0.92))
         .border_1()
-        .border_color(hsla_of(0xFFFFFF, 0.07))
+        .border_color(hsla(0xF5B956, 0.22))
 }
 
-fn panel_title(text: &str) -> Div {
+fn chip_btn(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    bg: u32,
+    fg: u32,
+) -> gpui::Stateful<Div> {
     div()
-        .text_size(px(10.))
+        .id(id.into())
+        .px(px(9.))
+        .py(px(5.))
+        .rounded(px(7.))
+        .bg(rgb(bg))
+        .text_color(rgb(fg))
+        .text_size(px(11.))
         .font_weight(FontWeight::BOLD)
-        .text_color(hsla_of(art::CREAM, 0.55))
-        .child(text.to_uppercase())
-}
-
-fn pill(text: impl Into<String>, accent: u32, filled: bool) -> Div {
-    let text = text.into();
-    div()
-        .px(px(8.))
-        .py(px(2.))
-        .rounded_full()
-        .bg(if filled {
-            hsla_of(accent, 0.9)
-        } else {
-            hsla_of(accent, 0.16)
-        })
-        .border_1()
-        .border_color(hsla_of(accent, 0.55))
-        .text_size(px(10.))
-        .font_weight(FontWeight::BOLD)
-        .text_color(if filled {
-            tone(art::INK)
-        } else {
-            hsla_of(accent_light(accent), 0.95)
-        })
-        .child(text)
-}
-
-fn accent_light(hex: u32) -> u32 {
-    let hsl: Hsla = rgb(hex).into();
-    let mut out = hsl;
-    out.l = (out.l + 0.22).min(0.92);
-    out.s = (out.s - 0.1).max(0.0);
-    let rgba: gpui::Rgba = out.into();
-    rgba_to_hex(rgba)
-}
-
-fn rgba_to_hex(rgba: gpui::Rgba) -> u32 {
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    (r << 16) | (g << 8) | b
-}
-
-fn tone(hex: u32) -> Hsla {
-    rgb(hex).into()
-}
-
-fn hsla_of(hex: u32, alpha: f32) -> Hsla {
-    let mut color = tone(hex);
-    color.a = alpha;
-    color
-}
-
-/// Canvas wrapper: `data` is produced in prepaint and handed to `paint`.
-fn art<T: 'static>(
-    w: f32,
-    h: f32,
-    data: T,
-    paint: impl FnOnce(Bounds<gpui::Pixels>, &T, &mut Window) + 'static,
-) -> AnyElement {
-    canvas(
-        move |_bounds, _window, _cx| data,
-        move |bounds, data, window, _cx| paint(bounds, &data, window),
-    )
-    .w(px(w))
-    .h(px(h))
-    .flex_none()
-    .into_any_element()
-}
-
-/// Labels worn by chips: dark text on light pieces, cream on dark ones.
-fn ink_on(hex: u32) -> Hsla {
-    let hsl: Hsla = rgb(hex).into();
-    if hsl.l > 0.55 {
-        hsla_of(art::INK, 0.92)
-    } else {
-        hsla_of(art::CREAM, 0.96)
-    }
-}
-
-fn color_chip(color: CamelColor, value: Option<u8>, size: f32) -> AnyElement {
-    let hex = camel_color(color);
-    let mut chip = div()
+        .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
-        .w(px(size))
-        .h(px(size))
-        .rounded(px(4.))
-        .bg(tone(hex))
-        .border_1()
-        .border_color(hsla_of(0x000000, 0.35))
-        .text_size(px(size * 0.56))
-        .font_weight(FontWeight::BOLD)
-        .text_color(ink_on(hex));
-    if let Some(value) = value {
-        chip = chip.child(format!("{value}"));
-    }
-    chip.into_any_element()
-}
-
-fn crazy_chip(color: CrazyColor, size: f32) -> AnyElement {
-    let hex = crazy_color(color);
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(size))
-        .h(px(size))
-        .rounded(px(4.))
-        .bg(tone(hex))
-        .border_1()
-        .border_color(hsla_of(0x000000, 0.45))
-        .text_size(px(size * 0.5))
-        .font_weight(FontWeight::BOLD)
-        .text_color(ink_on(hex))
-        .child("✱")
-        .into_any_element()
-}
-
-fn coin_badge(total: i64, size: f32) -> AnyElement {
-    let ones = total.rem_euclid(5);
-    let fives = total.div_euclid(5);
-    div()
-        .flex()
-        .items_center()
-        .gap(px(2.))
-        .child(art(size * 1.55, size * 0.8, (ones, fives), |bounds, data, window| {
-            art::paint_coins(art::Pen::fit(bounds), window, data.0, data.1);
-        }))
-        .child(
-            div()
-                .text_size(px(size * 0.52))
-                .font_weight(FontWeight::BOLD)
-                .text_color(hsla_of(art::BRASS, 1.0))
-                .child(format!("{total}")),
-        )
-        .into_any_element()
-}
-
-fn ticket_label(value: u8, size: f32) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(size))
-        .h(px(size * 0.72))
-        .rounded(px(3.))
-        .bg(hsla_of(art::CREAM, 0.92))
-        .border_1()
-        .border_color(hsla_of(art::SAND_EDGE, 0.55))
-        .text_size(px(size * 0.46))
-        .font_weight(FontWeight::BOLD)
-        .text_color(hsla_of(art::INK, 0.9))
-        .child(format!("{value}"))
-        .into_any_element()
+        .child(label.into())
 }
 
 // ---------------------------------------------------------------------------
-// render
+// Main Render
 // ---------------------------------------------------------------------------
 
 impl Render for Board {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = f32::from(window.viewport_size().width);
-        let compact = width < 840.0;
-        let s = Sizes::for_viewport(compact);
-
-        let body = if compact {
-            self.body_compact(&s, cx)
-        } else {
-            self.body_wide(&s, cx)
-        };
+        let vp = window.viewport_size();
+        let vw = f32::from(vp.width);
+        let compact = vw < 900.0;
 
         div()
+            .w_full()
+            .h_full()
             .flex()
             .flex_col()
-            .size_full()
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgb(0x1E150D), 0.0),
+                linear_color_stop(rgb(0x120C07), 1.0),
+            ))
+            .text_color(rgb(art::CREAM))
             .font_family(FONT_FAMILY)
-            .bg(tone(art::TABLE))
-            .text_color(hsla_of(art::CREAM, 0.92))
-            .child(self.top_bar(&s, cx))
-            .child(body)
+            .overflow_hidden()
+            .child(self.render_top_bar(compact, cx))
+            .child(self.render_body(compact, cx))
+            .child(self.render_bottom_bar(compact, cx))
     }
 }
 
 impl Board {
-    // -- chrome -------------------------------------------------------------
+    fn render_top_bar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let leg = self.state.leg;
+        let tickets_left = self.state.pyramid_tickets_left;
+        let in_replay = self.replay.is_some();
 
-    fn top_bar(&mut self, s: &Sizes, _cx: &mut Context<Self>) -> AnyElement {
-        let leg = self.state.leg.max(1);
-        let phase = logic::phase_name(self.state.phase);
-        let phase_accent = match self.state.phase {
-            Phase::Lobby => art::WATER,
-            Phase::Racing => art::BRASS,
-            Phase::Finished => 0xC63A3A,
+        let title = if in_replay {
+            format!(
+                "🎞️ HISTORY · {}",
+                self.replay
+                    .as_ref()
+                    .map(|r| r.label.as_str())
+                    .unwrap_or("Table")
+            )
+        } else if self.meta.solo_mode {
+            "🐪 CAMEL UP · SOLO".to_string()
+        } else if !self.meta.label.is_empty() {
+            format!("🐪 {}", self.meta.label)
+        } else {
+            "🐪 CAMEL UP".to_string()
         };
-        let turn_name = self
-            .state
-            .current()
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "—".to_string());
-        let turn_index = self.state.current_player;
-        let mine = self.is_my_turn();
-        let me_name = self
-            .me()
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "spectator".to_string());
 
-        let logo = div()
+        let mut dice_strip = div().flex().flex_row().items_center().gap(px(4.));
+        for die in DieType::ALL {
+            let remaining = self.state.pyramid_dice.contains(&die);
+            let col = match die {
+                DieType::Blue => 0x3B82F6,
+                DieType::Green => 0x22C55E,
+                DieType::Yellow => 0xEAB308,
+                DieType::Purple => 0xA855F7,
+                DieType::Red => 0xEF4444,
+                DieType::Crazy => 0x9CA3AF,
+            };
+            dice_strip = dice_strip.child(
+                div()
+                    .w(px(12.))
+                    .h(px(12.))
+                    .rounded(px(3.))
+                    .bg(if remaining {
+                        hsla(col, 1.0)
+                    } else {
+                        hsla(col, 0.22)
+                    })
+                    .border_1()
+                    .border_color(if remaining {
+                        hsla(0xFFFFFF, 0.55)
+                    } else {
+                        hsla(0xFFFFFF, 0.12)
+                    }),
+            );
+        }
+
+        let mut right_tools = div().flex().flex_row().items_center().gap(px(5.)).flex_wrap();
+
+        if self.meta.peeking && !in_replay {
+            right_tools = right_tools.child(
+                chip_btn("btn-unpeek", "← Lobby", 0xE8C060, 0x1E140A)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                        this.emit(UiIntent::OpenLobby);
+                    })),
+            );
+        }
+
+        if self.meta.share_token.is_some() && !self.meta.solo_mode && !in_replay {
+            right_tools = right_tools.child(
+                chip_btn("btn-qr", "📱 QR", 0x38281A, art::CREAM)
+                    .border_1()
+                    .border_color(hsla(0xF5B956, 0.35))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                        this.emit(UiIntent::OpenQr);
+                    })),
+            );
+        }
+
+        let sound_lbl = if self.meta.sound_enabled { "🔊" } else { "🔇" };
+        right_tools = right_tools.child(
+            chip_btn("btn-sound", sound_lbl, 0x38281A, art::CREAM)
+                .border_1()
+                .border_color(hsla(0xFFFFFF, 0.15))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                    this.emit(UiIntent::ToggleSound);
+                })),
+        );
+
+        if !in_replay {
+            if compact {
+                right_tools = right_tools.child(
+                    chip_btn(
+                        "btn-sb-mob",
+                        if self.show_scoreboard_mobile { "👥✕" } else { "👥" },
+                        if self.show_scoreboard_mobile { 0xC4923F } else { 0x38281A },
+                        if self.show_scoreboard_mobile { 0x1E140A } else { art::CREAM },
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.show_scoreboard_mobile = !this.show_scoreboard_mobile;
+                        cx.notify();
+                    })),
+                );
+            }
+
+            right_tools = right_tools
+                .child(
+                    chip_btn(
+                        "btn-chronicle",
+                        "📜",
+                        if self.show_chronicle { 0xC4923F } else { 0x38281A },
+                        if self.show_chronicle { 0x1E140A } else { art::CREAM },
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.show_chronicle = !this.show_chronicle;
+                        if this.show_chronicle {
+                            this.show_rules = false;
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    chip_btn(
+                        "btn-rules",
+                        "📖",
+                        if self.show_rules { 0xC4923F } else { 0x38281A },
+                        if self.show_rules { 0x1E140A } else { art::CREAM },
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.show_rules = !this.show_rules;
+                        if this.show_rules {
+                            this.show_chronicle = false;
+                        }
+                        cx.notify();
+                    })),
+                );
+
+            if self.meta.solo_mode {
+                right_tools = right_tools.child(
+                    chip_btn("btn-exit-solo", "Exit Solo", 0x991B1B, 0xFEF3C7)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                            this.emit(UiIntent::ExitSolo);
+                        })),
+                );
+            } else {
+                right_tools = right_tools
+                    .child(
+                        chip_btn("btn-solo", "🎮 Solo", 0x38281A, art::CREAM)
+                            .border_1()
+                            .border_color(hsla(0xFFFFFF, 0.15))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                                this.emit(UiIntent::EnterSolo);
+                            })),
+                    )
+                    .child(
+                        chip_btn("btn-admin", "🛡️ Admin", 0x5C3A16, 0xFDE68A)
+                            .border_1()
+                            .border_color(hsla(0xF5B956, 0.45))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                                this.emit(UiIntent::OpenAdmin);
+                            })),
+                    );
+            }
+        } else {
+            let insp_on = self
+                .replay
+                .as_ref()
+                .map(|r| r.show_inspector)
+                .unwrap_or(false);
+            right_tools = right_tools
+                .child(
+                    chip_btn(
+                        "btn-replay-insp",
+                        "📋 Event",
+                        if insp_on { 0xC4923F } else { 0x38281A },
+                        if insp_on { 0x1E140A } else { art::CREAM },
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(ref mut r) = this.replay {
+                            r.show_inspector = !r.show_inspector;
+                            cx.notify();
+                        }
+                    })),
+                )
+                .child(
+                    chip_btn("btn-replay-exit", "← Exit History", 0x991B1B, 0xFEF3C7)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                            this.emit(UiIntent::ReplayExit);
+                        })),
+                );
+        }
+
+        div()
+            .w_full()
             .flex()
-            .flex_col()
-            .gap(px(0.))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(7.))
+            .bg(hsla(0x160F09, 0.96))
+            .border_b_1()
+            .border_color(hsla(0xF5B956, 0.25))
+            .flex_wrap()
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_baseline()
-                    .gap(px(6.))
+                    .items_center()
+                    .gap(px(10.))
+                    .flex_wrap()
                     .child(
                         div()
-                            .text_size(px(if s.compact { 18. } else { 23. }))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(art::CREAM, 0.98))
-                            .child("CAMEL UP"),
+                            .text_color(rgb(0xF5C469))
+                            .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(9.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(art::BRASS, 0.95))
-                            .child("SECOND EDITION"),
-                    ),
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .bg(hsla(0xF5B956, 0.16))
+                            .text_size(px(11.))
+                            .text_color(rgb(0xFDE68A))
+                            .child(format!("Leg {leg} · 🎟 {tickets_left}/5")),
+                    )
+                    .child(dice_strip),
             )
-            .child(
+            .child(right_tools)
+    }
+
+    fn render_body(&self, compact: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let mut body = div()
+            .id("board-body")
+            .flex_1()
+            .w_full()
+            .min_h(px(0.))
+            .flex()
+            .when(compact, |d| d.flex_col().overflow_y_scroll())
+            .when(!compact, |d| d.flex_row().overflow_hidden())
+            .gap(px(8.))
+            .p(px(8.));
+
+        // Left Scoreboard (persistent on desktop, collapsible on mobile)
+        if !compact || self.show_scoreboard_mobile {
+            body = body.child(self.render_scoreboard(compact, cx));
+        }
+
+        // Center Tabletop
+        body = body.child(self.render_tabletop(compact, cx));
+
+        // Right Drawer (Standings/Chronicle, Rules, or Replay Event Inspector)
+        if let Some(ref rep) = self.replay {
+            if rep.show_inspector {
+                body = body.child(self.render_replay_inspector(rep, compact));
+            }
+        } else if self.show_rules {
+            body = body.child(self.render_rules_drawer(compact));
+        } else if self.show_chronicle || !compact {
+            body = body.child(self.render_chronicle_drawer(compact));
+        }
+
+        body
+    }
+
+    fn render_scoreboard(&self, compact: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let mut sorted: Vec<&Player> = self.state.players.iter().collect();
+        sorted.sort_by(|a, b| b.coins.cmp(&a.coins).then_with(|| a.seat.cmp(&b.seat)));
+
+        let cur_id = self.state.current_player().map(|p| p.id.as_str());
+        let host_sid = self.state.host_sid.as_deref();
+
+        let mut box_div = panel(10.)
+            .id("scoreboard-panel")
+            .when(!compact, |d| {
+                d.w(px(228.)).flex_shrink_0().h_full().overflow_y_scroll()
+            })
+            .when(compact, |d| d.w_full().flex_shrink_0());
+
+        box_div = box_div.child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(hsla(art::CREAM, 0.6))
+                        .child("PLAYERS & SCOREBOARD"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(hsla(0xF5B956, 0.8))
+                        .child(format!("Round {}", self.state.round.max(1))),
+                ),
+        );
+
+        if sorted.is_empty() {
+            box_div = box_div.child(
                 div()
-                    .text_size(px(9.5))
-                    .text_color(hsla_of(art::CREAM, 0.45))
-                    .child(format!(
-                        "room {} · {} players · you are {}",
-                        self.state.room,
-                        self.state.players.len(),
-                        me_name
-                    )),
+                    .text_size(px(11.))
+                    .text_color(hsla(art::CREAM, 0.5))
+                    .child("Waiting for players in lobby…"),
+            );
+            return box_div;
+        }
+
+        let mut rank = 0usize;
+        let mut prev_coins = None;
+        for (idx, pl) in sorted.into_iter().enumerate() {
+            if prev_coins != Some(pl.coins) {
+                rank = idx + 1;
+                prev_coins = Some(pl.coins);
+            }
+            let is_turn = cur_id == Some(pl.id.as_str()) && self.state.phase == Phase::Playing;
+            let is_host = !pl.is_ai && host_sid == Some(pl.sid.as_str());
+            let connected = pl.is_ai || self.meta.connected_sids.contains(&pl.sid);
+            let ch = character_of(pl.seat);
+            let can_rename = !pl.is_ai
+                && self.replay.is_none()
+                && !self.meta.solo_mode
+                && (self.meta.you.is_admin
+                    || self.meta.you.is_host
+                    || self.meta.you.sid.as_deref() == Some(pl.sid.as_str()));
+            let flash = self.rank_flashes.get(&pl.id).copied();
+
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .p(px(7.))
+                .rounded(px(8.))
+                .bg(if is_turn {
+                    hsla(0xF5B956, 0.20)
+                } else {
+                    hsla(0x16100A, 0.72)
+                })
+                .border_1()
+                .border_color(if is_turn {
+                    hsla(0xF5B956, 1.0)
+                } else {
+                    hsla(ch.hex, 0.35)
+                });
+
+            let mut header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.));
+
+            let presence_col = if pl.is_ai {
+                0x38BDF8
+            } else if connected {
+                0x22C55E
+            } else {
+                0xEF4444
+            };
+
+            let mut name_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .w(px(7.))
+                        .h(px(7.))
+                        .rounded_full()
+                        .bg(rgb(presence_col))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(ch.hex))
+                        .child(format!("#{rank} {}", ch.icon)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(art::CREAM))
+                        .child(format!(
+                            "{}{}",
+                            if is_host { "👑 " } else { "" },
+                            pl.name
+                        )),
+                );
+
+            if can_rename {
+                let seat_idx = pl.seat;
+                let cur_name = pl.name.clone();
+                name_row = name_row.child(
+                    div()
+                        .id(("rename-pl", seat_idx))
+                        .px(px(3.))
+                        .text_size(px(10.))
+                        .cursor_pointer()
+                        .text_color(hsla(art::CREAM, 0.65))
+                        .child("✏️")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                            this.emit(UiIntent::RequestRename {
+                                seat: seat_idx,
+                                current_name: cur_name.clone(),
+                            });
+                        })),
+                );
+            }
+
+            let mut coins_row = div().flex().flex_row().items_center().gap(px(4.));
+            if let Some(fl) = flash {
+                let (txt, col) = if fl.delta > 0 {
+                    (format!("▲+{}", fl.delta), 0x34D399)
+                } else {
+                    (format!("▼{}", fl.delta), 0xFB7185)
+                };
+                coins_row = coins_row.child(
+                    div()
+                        .px(px(4.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(hsla(col, 0.22))
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(col))
+                        .child(txt),
+                );
+            }
+            coins_row = coins_row.child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFACC15))
+                    .child(format!("{}💰", pl.coins)),
             );
 
-        let status_pills = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .child(pill(format!("LEG {leg}"), art::BRASS, true))
-            .child(pill(phase.to_uppercase(), phase_accent, false))
-            .when(!s.compact, |el| {
-                el.child(pill(
-                    format!("{} / {}", self.state.seq, self.log.len()),
-                    art::CREAM,
-                    false,
-                ))
-            });
+            header = header.child(name_row).child(coins_row);
+            card = card.child(header);
 
-        let turn = div()
+            // Sub-row: tickets, leg bets, finish cards left
+            let mut meta_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(10.))
+                .text_color(hsla(art::CREAM, 0.72))
+                .child(format!("🎟{}", pl.pyramid_tickets))
+                .child(format!("🏆{}/5", pl.race_cards_left));
+
+            for lb in &pl.leg_bets {
+                meta_row = meta_row.child(
+                    div()
+                        .px(px(4.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgb(logic::camel_css_hex(lb.camel_id)))
+                        .text_color(rgb(if lb.camel_id == CamelColor::Yellow {
+                            0x1E140A
+                        } else {
+                            0xFFFFFF
+                        }))
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("{}", lb.value)),
+                );
+            }
+            card = card.child(meta_row);
+
+            box_div = box_div.child(card);
+        }
+
+        box_div
+    }
+
+    fn render_tabletop(&self, compact: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let sway = (self.now_ms * 0.0018).sin() as f32;
+        let sway2 = (self.now_ms * 0.0014 + 1.3).sin() as f32;
+
+        let valid_spaces = if self.tray == ActionTray::DesertTile && self.can_act() {
+            self.valid_tile_spaces()
+        } else {
+            Vec::new()
+        };
+        let hop_info = self.active_hop_space();
+        let my_pid = self.my_active_pid();
+
+        let mut arena = div()
+            .id("tabletop-arena")
+            .flex_1()
+            .min_w(px(0.))
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(12.))
+            .bg(linear_gradient(
+                160.0,
+                linear_color_stop(rgb(0xE9C98E), 0.0),
+                linear_color_stop(rgb(0xC6934C), 1.0),
+            ))
+            .border_2()
+            .border_color(rgb(art::SAND_EDGE))
+            .when(!compact, |d| d.h_full().overflow_y_scroll());
+
+        // Top ambient desert palms + Move/Tile callout bar
+        let callout = self
+            .move_anim
+            .as_ref()
+            .and_then(|a| a.tile_callout.clone())
+            .or_else(|| self.state.logs.first().cloned())
+            .unwrap_or_else(|| "Desert Track · Spaces 1–16".to_string());
+
+        arena = arena.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            art::paint_palm_tree(art::Pen::fit(bounds), window, sway);
+                        },
+                    )
+                    .w(px(36.))
+                    .h(px(36.))
+                    .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(8.))
+                        .bg(hsla(0x21160C, 0.82))
+                        .text_color(rgb(0xFEF3C7))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(callout),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            art::paint_palm_tree(art::Pen::fit(bounds), window, sway2);
+                        },
+                    )
+                    .w(px(36.))
+                    .h(px(36.))
+                    .flex_shrink_0(),
+                ),
+        );
+
+        // 16-space Track (responsive: 4 rows of 4 on compact <900px so it NEVER overflows 390px;
+        // 2 rows of 8 on desktop for spacious projected-3D camel towers!)
+        let cols = if compact { 4 } else { 8 };
+        let rows = TRACK_SPACES / cols;
+        let tile_h = if compact { 82.0 } else { 108.0 };
+
+        let mut track_grid = div().w_full().flex().flex_col().gap(px(5.));
+        for r in 0..rows {
+            let mut row_div = div().w_full().flex().flex_row().gap(px(5.));
+            for c in 0..cols {
+                let s = r * cols + c;
+                let stack = self
+                    .state
+                    .stacks
+                    .get(s)
+                    .cloned()
+                    .unwrap_or_default();
+                let desert_tile = self.state.desert_tiles.get(&s).cloned();
+                let is_valid = valid_spaces.contains(&s);
+                let is_hop = hop_info.map(|(sp, _)| sp == s as i32).unwrap_or(false);
+                let is_my_tile = desert_tile
+                    .as_ref()
+                    .and_then(|t| my_pid.as_deref().map(|pid| t.player_id == pid))
+                    .unwrap_or(false);
+                let owner_color = desert_tile
+                    .as_ref()
+                    .and_then(|t| {
+                        self.state
+                            .players
+                            .iter()
+                            .find(|p| p.id == t.player_id)
+                            .map(|p| logic::seat_color_hex(p.seat))
+                    })
+                    .unwrap_or(0xF5B956);
+
+                let space_num = (s + 1) as u8;
+                let tile_side = self.tile_side;
+                let can_click = is_valid || (is_my_tile && self.can_act());
+
+                let mut cell = div()
+                    .id(("track-space", s))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(px(tile_h))
+                    .relative()
+                    .rounded(px(8.))
+                    .bg(if is_hop {
+                        hsla(0xFACC15, 0.42)
+                    } else if is_valid {
+                        hsla(0x10B981, 0.28)
+                    } else {
+                        hsla(art::PATH_SAND, 0.92)
+                    })
+                    .border_2()
+                    .border_color(if is_hop {
+                        hsla(0xFACC15, 1.0)
+                    } else if is_valid {
+                        hsla(0x10B981, 1.0)
+                    } else if space_num == 16 {
+                        hsla(0xDC2626, 1.0)
+                    } else if space_num == 1 {
+                        hsla(0x2563EB, 1.0)
+                    } else {
+                        hsla(art::SAND_EDGE, 0.55)
+                    })
+                    .when(can_click, |d| d.cursor_pointer());
+
+                if is_valid {
+                    cell = cell.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.emit(UiIntent::GameAction(Action::DesertTile {
+                            space_idx: s,
+                            tile_type: tile_side,
+                        }));
+                        this.tray = ActionTray::None;
+                        cx.notify();
+                    }));
+                } else if is_my_tile && self.can_act() {
+                    cell = cell.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.tray = ActionTray::DesertTile;
+                        cx.notify();
+                    }));
+                }
+
+                // Vector painted sand space + camels OR desert tile
+                let dt_copy = desert_tile.clone();
+                let stack_copy = stack.clone();
+                cell = cell
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                art::paint_space(art::Pen::stretched(bounds), window, space_num);
+                                if let Some(ref dt) = dt_copy {
+                                    art::paint_spectator(
+                                        art::Pen::fit(bounds),
+                                        window,
+                                        dt.tile_type == DesertTileType::Mirage,
+                                        owner_color,
+                                    );
+                                }
+                                if !stack_copy.is_empty() {
+                                    art::paint_stack(
+                                        art::Pen::stacked(bounds, stack_copy.len()),
+                                        window,
+                                        &stack_copy,
+                                    );
+                                }
+                            },
+                        )
+                        .w_full()
+                        .h_full(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.))
+                            .left(px(4.))
+                            .px(px(4.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(hsla(0x1E140A, 0.72))
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(if space_num == 16 {
+                                0xFCA5A5
+                            } else {
+                                art::CREAM
+                            }))
+                            .child(if space_num == 16 {
+                                "16 🏁".to_string()
+                            } else if space_num == 1 {
+                                "1 ▶".to_string()
+                            } else {
+                                format!("{space_num}")
+                            }),
+                    );
+
+                if let Some(ref dt) = desert_tile {
+                    let badge = match dt.tile_type {
+                        DesertTileType::Oasis => "📣+1",
+                        DesertTileType::Mirage => "👎-1",
+                    };
+                    cell = cell.child(
+                        div()
+                            .absolute()
+                            .bottom(px(3.))
+                            .right(px(3.))
+                            .px(px(4.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgb(if dt.tile_type == DesertTileType::Oasis {
+                                0x059669
+                            } else {
+                                0xBE123C
+                            }))
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(badge),
+                    );
+                }
+
+                row_div = row_div.child(cell);
+            }
+            track_grid = track_grid.child(row_div);
+        }
+        arena = arena.child(track_grid);
+
+        // Finish Runoff / Crazy Runoff banner if any camel crossed finish/start
+        let fin_camels: Vec<CamelId> = self
+            .state
+            .finish_runoff
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let crz_camels: Vec<CamelId> = self
+            .state
+            .crazy_runoff
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        if !fin_camels.is_empty() || !crz_camels.is_empty() {
+            let mut runoff = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(8.))
+                .bg(hsla(0x1E140A, 0.82))
+                .text_size(px(11.));
+            if !fin_camels.is_empty() {
+                let names: Vec<&str> = fin_camels.iter().map(|c| c.name()).collect();
+                runoff = runoff.child(
+                    div()
+                        .text_color(rgb(0xFACC15))
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("🏁 Past Finish: {}", names.join(", "))),
+                );
+            }
+            if !crz_camels.is_empty() {
+                let names: Vec<&str> = crz_camels.iter().map(|c| c.name()).collect();
+                runoff = runoff.child(
+                    div()
+                        .text_color(rgb(0xFCA5A5))
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("↩ Reverse Runoff: {}", names.join(", "))),
+                );
+            }
+            arena = arena.child(runoff);
+        }
+
+        // Center Pyramid, Rolled Dice Rug, Leg Bet Tents, and Finish Card Piles
+        arena = arena.child(self.render_center_props(compact, cx));
+
+        // Spotlight Ceremony overlay (Leg or Final scoring with confetti & crumbling cookie)
+        if let Some(ref cer) = self.ceremony {
+            if let Some(el) = self.render_ceremony_overlay(cer, cx) {
+                arena = arena.child(el);
+            }
+        }
+
+        arena
+    }
+
+    fn render_center_props(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let can_act = self.can_act();
+        let glow = self.pyramid_shake_glow();
+        let tickets_left = self.state.pyramid_tickets_left as usize;
+        let rolled = self.state.rolled_dice_history.clone();
+
+        // 1. Pyramid + Tickets + Dice Rug
+        let mut pyramid_card = div()
+            .id("pyramid-click")
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.))
-            .px(px(10.))
-            .py(px(5.))
+            .p(px(8.))
             .rounded(px(10.))
-            .bg(hsla_of(if mine { 0x2E6B72 } else { art::TABLE_WARM }, 0.9))
+            .bg(hsla(0x21160C, 0.85))
             .border_1()
-            .border_color(hsla_of(if mine { 0x6FC2B4 } else { art::CREAM }, 0.25))
+            .border_color(if can_act {
+                hsla(0xF5B956, 1.0)
+            } else {
+                hsla(0xF5B956, 0.25)
+            })
+            .when(can_act, |d| d.cursor_pointer());
+
+        if can_act {
+            pyramid_card = pyramid_card.on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                this.emit(UiIntent::GameAction(Action::Shake));
+            }));
+        }
+
+        let mut dice_row = div().flex().flex_row().flex_wrap().gap(px(4.));
+        if rolled.is_empty() {
+            dice_row = dice_row.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(hsla(art::CREAM, 0.5))
+                    .child("No dice rolled this leg"),
+            );
+        } else {
+            for rd in rolled {
+                let hex = rd.color_hex;
+                let val = rd.value;
+                let crazy = rd.crazy;
+                dice_row = dice_row.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            if crazy {
+                                art::paint_grey_die(art::Pen::fit(bounds), window, val);
+                            } else {
+                                art::paint_die(art::Pen::fit(bounds), window, hex, val, false);
+                            }
+                        },
+                    )
+                    .w(px(28.))
+                    .h(px(28.)),
+                );
+            }
+        }
+
+        pyramid_card = pyramid_card
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        art::paint_pyramid(art::Pen::fit(bounds), window, glow);
+                    },
+                )
+                .w(px(58.))
+                .h(px(58.))
+                .flex_shrink_0(),
+            )
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(24.))
-                    .rounded_full()
-                    .bg(tone(player_accent(turn_index)))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(hsla_of(art::INK, 0.9))
+                    .flex_col()
+                    .gap(px(4.))
                     .child(
-                        turn_name
-                            .chars()
-                            .next()
-                            .map(|c| c.to_uppercase().to_string())
-                            .unwrap_or_default(),
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFDE68A))
+                            .child(format!(
+                                "Pyramid ({tickets_left}/5 🎟){}",
+                                if can_act { " · Click to Shake" } else { "" }
+                            )),
+                    )
+                    .child(dice_row),
+            );
+
+        // 2. 5 Leg Betting Tents (directly clickable!)
+        let mut tents = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.))
+            .p(px(8.))
+            .rounded(px(10.))
+            .bg(hsla(0x21160C, 0.85))
+            .border_1()
+            .border_color(hsla(0xF5B956, 0.25));
+
+        for (i, cid) in CamelColor::ALL.into_iter().enumerate() {
+            let pile = self.state.leg_tiles.get(&cid);
+            let rem = pile.map(|v| v.len()).unwrap_or(0);
+            let top = pile.and_then(|v| v.first().copied());
+            let hex = art::camel_color(cid);
+            let clickable = can_act && top.is_some();
+
+            let mut tent_btn = div()
+                .id(("tent", i))
+                .w(px(if compact { 52. } else { 58. }))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.))
+                .p(px(4.))
+                .rounded(px(7.))
+                .bg(hsla(hex, if top.is_some() { 0.22 } else { 0.06 }))
+                .border_1()
+                .border_color(hsla(hex, if clickable { 0.85 } else { 0.25 }))
+                .when(clickable, |d| d.cursor_pointer());
+
+            if clickable {
+                tent_btn = tent_btn.on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                    this.emit(UiIntent::GameAction(Action::LegBet { camel_id: cid }));
+                }));
+            }
+
+            tent_btn = tent_btn
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            art::paint_tent(art::Pen::fit(bounds), window, hex, rem);
+                        },
+                    )
+                    .w(px(36.))
+                    .h(px(30.)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(if top.is_some() { 0xFEF3C7 } else { 0x78716C }))
+                        .child(match top {
+                            Some(v) => format!("{v}💰"),
+                            None => "—".to_string(),
+                        }),
+                );
+
+            tents = tents.child(tent_btn);
+        }
+
+        // 3. Finish Winner / Loser Piles
+        let win_count = self.state.overall_winner_bets.len();
+        let lose_count = self.state.overall_loser_bets.len();
+        let finish_piles = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .p(px(8.))
+            .rounded(px(10.))
+            .bg(hsla(0x21160C, 0.85))
+            .border_1()
+            .border_color(hsla(0xF5B956, 0.25))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            |bounds, _, window, _| {
+                                art::paint_finish_card(art::Pen::fit(bounds), window, 0xF59E0B);
+                            },
+                        )
+                        .w(px(34.))
+                        .h(px(34.)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFDE68A))
+                            .child(format!("🥇 {win_count}")),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .items_center()
+                    .gap(px(2.))
                     .child(
-                        div()
-                            .text_size(px(8.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(art::CREAM, 0.5))
-                            .child(if mine { "YOUR TURN" } else { "TO ACT" }),
+                        canvas(
+                            |_, _, _| {},
+                            |bounds, _, window, _| {
+                                art::paint_finish_card(art::Pen::fit(bounds), window, 0xEF4444);
+                            },
+                        )
+                        .w(px(34.))
+                        .h(px(34.)),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(10.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(art::CREAM, 0.95))
-                            .child(turn_name),
+                            .text_color(rgb(0xFCA5A5))
+                            .child(format!("🐢 {lose_count}")),
                     ),
             );
 
-        let inner = if s.compact {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .w_full()
-                        .child(logo)
-                        .child(turn),
-                )
-                .child(status_pills)
-        } else {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(14.))
-                .w_full()
-                .child(logo)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(14.))
-                        .child(status_pills)
-                        .child(turn),
-                )
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_stretch()
+            .gap(px(8.))
+            .child(pyramid_card)
+            .child(tents)
+            .child(finish_piles)
+    }
+
+    fn render_ceremony_overlay(
+        &self,
+        cer: &CeremonyAnim,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let elapsed = (self.now_ms - cer.started_ms).max(0.0);
+        let idx = (elapsed / cer.per_slide_ms) as usize;
+        let slide = cer.slides.get(idx)?;
+        let phase = ((elapsed % cer.per_slide_ms) / cer.per_slide_ms) as f32;
+
+        let (title, subtitle, positive, seat, delta_txt) = match slide {
+            CeremonySlide::Leg {
+                leg,
+                player_name,
+                seat,
+                items,
+                net,
+            } => (
+                format!("🏜️ Leg {leg} Spotlight · {} {player_name}", character_of(*seat).icon),
+                items.join("  ·  "),
+                *net >= 0,
+                *seat,
+                format!("{}{}💰", if *net >= 0 { "+" } else { "−" }, net.abs()),
+            ),
+            CeremonySlide::FinalBet {
+                bet_type,
+                player_name,
+                seat,
+                camel,
+                correct,
+                delta,
+            } => (
+                format!(
+                    "🏆 {} Finish Card · {} {player_name}",
+                    match bet_type {
+                        BetType::Winner => "WINNER",
+                        BetType::Loser => "LOSER",
+                    },
+                    character_of(*seat).icon
+                ),
+                format!(
+                    "Backed {} — {}",
+                    camel.name(),
+                    if *correct { "NAILED IT!" } else { "Missed!" }
+                ),
+                *correct,
+                *seat,
+                format!("{}{}💰", if *delta >= 0 { "+" } else { "−" }, delta.abs()),
+            ),
         };
 
-        div()
+        let ch_hex = character_of(seat).hex;
+        let card = div()
+            .w_full()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(10.))
-            .when(!s.compact, |el| el.h(px(62.)))
-            .when(s.compact, |el| el.py(px(6.)))
-            .px(px(s.pad + 4.))
-            .flex_shrink_0()
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(tone(0x241B14), 0.0),
-                linear_color_stop(tone(art::TABLE), 1.0),
-            ))
-            .border_b_1()
-            .border_color(hsla_of(art::BRASS, 0.25))
-            .child(inner)
-            .into_any_element()
-    }
-
-    fn body_wide(&mut self, s: &Sizes, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h(px(0.))
-            .gap(px(s.pad))
-            .px(px(s.pad))
-            .py(px(s.pad))
-            .child(self.rail(s, cx))
+            .p(px(10.))
+            .rounded(px(12.))
+            .bg(hsla(0x1C130A, 0.94))
+            .border_2()
+            .border_color(rgb(if positive { 0x34D399 } else { 0xFB7185 }))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let pen = art::Pen::fit(bounds);
+                        if positive {
+                            art::paint_confetti(pen, window, phase);
+                        } else {
+                            art::paint_crumbling_cookie(pen, window, phase);
+                        }
+                    },
+                )
+                .w(px(58.))
+                .h(px(58.))
+                .flex_shrink_0(),
+            )
             .child(
                 div()
-                    .flex()
-                    .flex_col()
                     .flex_1()
-                    .min_w(px(0.))
-                    .gap(px(s.pad))
-                    .child(self.track_card(s, cx))
-                    .child(self.action_bar(s, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .gap(px(s.pad))
-                            .child(self.standings_panel(s, cx))
-                            .child(self.log_panel(s)),
-                    ),
-            )
-            .child(self.side_column(s, cx))
-            .into_any_element()
-    }
-
-    fn body_compact(&mut self, s: &Sizes, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("camelup-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .gap(px(10.))
-            .px(px(10.))
-            .py(px(10.))
-            .overflow_y_scroll()
-            .child(self.track_card(s, cx))
-            .child(self.action_bar(s, cx))
-            .child(self.standings_panel(s, cx))
-            .child(self.players_strip(s, cx))
-            .child(self.betting_panel(s, cx))
-            .child(self.pyramid_panel(s, cx))
-            .child(self.piles_panel(s, cx))
-            .child(self.bank_panel(s))
-            .child(self.log_panel(s))
-            .into_any_element()
-    }
-
-    // -- left rail ----------------------------------------------------------
-
-    fn rail(&mut self, s: &Sizes, _cx: &mut Context<Self>) -> AnyElement {
-        let me = self.me_id();
-        let current = self.state.current().map(|p| p.id.clone());
-        let start_player = self.state.players.get(self.state.start_player).map(|p| p.id.clone());
-        let rows: Vec<AnyElement> = self
-            .state
-            .players
-            .iter()
-            .enumerate()
-            .map(|(index, player)| {
-                let is_current = current.as_deref() == Some(player.id.as_str());
-                let is_me = me.as_deref() == Some(player.id.as_str());
-                let is_start = start_player.as_deref() == Some(player.id.as_str());
-                let (tickets, pyramids) = logic::held_tickets(&self.state, &player.id);
-
-                let mut chips = div().flex().flex_row().items_center().gap(px(3.));
-                for (color, values) in &tickets {
-                    for value in values {
-                        chips = chips.child(color_chip(*color, Some(*value), 18.0));
-                    }
-                }
-                for _ in 0..pyramids {
-                    chips = chips.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(18.))
-                            .rounded(px(3.))
-                            .bg(hsla_of(art::BRASS, 0.85))
-                            .text_size(px(9.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(art::INK, 0.9))
-                            .child("★"),
-                    );
-                }
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .p(px(6.))
-                    .rounded(px(8.))
-                    .bg(if is_current {
-                        hsla_of(player_accent(index), 0.22)
-                    } else {
-                        hsla_of(0xFFFFFF, 0.03)
-                    })
-                    .border_1()
-                    .border_color(if is_current {
-                        hsla_of(player_accent(index), 0.75)
-                    } else {
-                        hsla_of(0xFFFFFF, 0.06)
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(16.))
-                                    .rounded_full()
-                                    .bg(tone(player_accent(index)))
-                                    .text_size(px(8.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla_of(art::INK, 0.9))
-                                    .child(if is_current { "▶" } else { "•" }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(12.))
-                                    .font_weight(if is_current {
-                                        FontWeight::BOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(hsla_of(art::CREAM, 0.95))
-                                    .overflow_hidden()
-                                    .child(player.name.clone()),
-                            )
-                            .when(is_start, |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(14.))
-                                        .rounded_full()
-                                        .bg(hsla_of(art::BRASS, 0.9))
-                                        .text_size(px(8.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(hsla_of(art::INK, 0.95))
-                                        .child("S"),
-                                )
-                            })
-                            .when(is_me, |el| {
-                                el.child(pill("YOU", 0x2E6B72, false))
-                            })
-                            .child(coin_badge(player.coins, 15.0)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(8.5))
-                                    .text_color(hsla_of(art::CREAM, 0.4))
-                                    .child("TICKETS"),
-                            )
-                            .child(chips),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        let hand = self
-            .me_id()
-            .and_then(|id| self.state.hands.get(&id).cloned())
-            .unwrap_or_default();
-        let mut hand_chips = div().flex().flex_row().items_center().gap(px(3.));
-        for color in &hand {
-            hand_chips = hand_chips.child(color_chip(*color, None, 18.0));
-        }
-
-        let last_leg = self.state.leg_results.last().map(|result| {
-            let order: Vec<&str> = result
-                .ranking
-                .iter()
-                .map(|c| camel_name(*c))
-                .collect();
-            format!("leg {} · {}", result.leg, order.join(" › "))
-        });
-
-        panel(s.radius())
-            .id("rail-scroll")
-            .w(px(s.rail_w))
-            .flex_none()
-            .overflow_y_scroll()
-            .child(panel_title("players"))
-            .children(rows)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .pt(px(6.))
-                    .border_t_1()
-                    .border_color(hsla_of(0xFFFFFF, 0.07))
-                    .child(panel_title("your hand"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(hsla_of(art::CREAM, 0.8))
-                                    .child(format!("{} finish cards", hand.len())),
-                            )
-                            .child(hand_chips),
-                    )
-                    .when_some(last_leg, |el, line| {
-                        el.child(
-                            div()
-                                .text_size(px(9.))
-                                .text_color(hsla_of(art::CREAM, 0.45))
-                                .child(line),
-                        )
-                    }),
-            )
-            .child(
-                div()
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .pt(px(6.))
-                    .border_t_1()
-                    .border_color(hsla_of(0xFFFFFF, 0.07))
-                    .child(panel_title("this turn"))
                     .child(
                         div()
-                            .text_size(px(9.))
-                            .text_color(hsla_of(art::CREAM, 0.5))
-                            .child(
-                                "one action: take a tent ticket · place or move your \
-                                 spectator tile · take a pyramid ticket and reveal a die · \
-                                 bet a finish card overall",
-                            ),
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ch_hex))
+                            .child(title),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.))
-                            .pt(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .text_color(hsla_of(art::CREAM, 0.45))
-                                    .child(format!(
-                                        "{} pyramid tickets · {} dice in the pyramid",
-                                        self.state.pyramid_tickets_left,
-                                        self.state.dice_in_pyramid.len()
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.))
-                            .text_color(hsla_of(art::CREAM, 0.35))
-                            .child(format!(
-                                "leg {} · room {} · seq {}",
-                                self.state.leg.max(1),
-                                self.state.room,
-                                self.state.seq
-                            )),
+                            .text_size(px(11.))
+                            .text_color(rgb(art::CREAM))
+                            .child(subtitle),
                     ),
             )
-            .into_any_element()
-    }
-
-    fn players_strip(&mut self, _s: &Sizes, _cx: &mut Context<Self>) -> AnyElement {
-        // horizontal version of the rail for phones
-        let me = self.me_id();
-        let current = self.state.current().map(|p| p.id.clone());
-        let rows: Vec<AnyElement> = self
-            .state
-            .players
-            .iter()
-            .enumerate()
-            .map(|(index, player)| {
-                let is_current = current.as_deref() == Some(player.id.as_str());
-                let is_me = me.as_deref() == Some(player.id.as_str());
-                let (tickets, pyramids) = logic::held_tickets(&self.state, &player.id);
-                let mut chips = div().flex().flex_row().items_center().gap(px(2.));
-                for (color, values) in &tickets {
-                    for value in values {
-                        chips = chips.child(color_chip(*color, Some(*value), 15.0));
-                    }
-                }
-                for _ in 0..pyramids {
-                    chips = chips.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(15.))
-                            .rounded(px(3.))
-                            .bg(hsla_of(art::BRASS, 0.85))
-                            .text_size(px(8.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(art::INK, 0.9))
-                            .child("★"),
-                    );
-                }
+            .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
-                    .p(px(7.))
-                    .w(px(138.))
-                    .flex_none()
-                    .rounded(px(8.))
-                    .bg(if is_current {
-                        hsla_of(player_accent(index), 0.22)
-                    } else {
-                        hsla_of(0xFFFFFF, 0.04)
-                    })
-                    .border_1()
-                    .border_color(if is_current {
-                        hsla_of(player_accent(index), 0.7)
-                    } else {
-                        hsla_of(0xFFFFFF, 0.07)
-                    })
+                    .items_end()
+                    .gap(px(4.))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla_of(player_accent(index), 1.0))
-                                    .child(player.name.clone()),
-                            )
-                            .when(is_me, |el| el.child(pill("YOU", 0x2E6B72, false)))
-                            .child(div().flex_1())
-                            .child(coin_badge(player.coins, 13.0)),
-                    )
-                    .child(div().flex().flex_row().gap(px(2.)).child(chips))
-                    .into_any_element()
-            })
-            .collect();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(panel_title("players"))
-            .child(
-                div()
-                    .id("players-strip")
-                    .flex()
-                    .flex_row()
-                    .gap(px(6.))
-                    .overflow_x_scroll()
-                    .children(rows),
-            )
-            .into_any_element()
-    }
-
-    // -- track --------------------------------------------------------------
-
-    fn track_card(&mut self, s: &Sizes, cx: &mut Context<Self>) -> AnyElement {
-        let legal = if self.spectator_armed.is_some() {
-            logic::legal_spectator_spaces(&self.state, self.me_id().as_deref())
-        } else {
-            Vec::new()
-        };
-
-        let mut row = div()
-            .id("track-scroll")
-            .flex()
-            .flex_row()
-            .items_end()
-            .gap(px(2.))
-            .px(px(2.))
-            .pb(px(4.))
-            .overflow_x_scroll();
-        row = row.child(self.gate_cell(s, true, cx));
-        for space in 1..=TRACK_SPACES {
-            row = row.child(self.space_cell(space, s, legal.contains(&space), cx));
-        }
-        row = row.child(self.gate_cell(s, false, cx));
-
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .p(px(8.))
-            .rounded(px(s.radius()))
-            .bg(linear_gradient(
-                115.,
-                linear_color_stop(tone(art::SAND_LIGHT), 0.0),
-                linear_color_stop(tone(art::SAND_DARK), 1.0),
-            ))
-            .border_1()
-            .border_color(hsla_of(art::SAND_EDGE, 0.85))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .px(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla_of(art::INK, 0.9))
-                                    .child("THE TRACK"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .text_color(hsla_of(art::INK, 0.6))
-                                    .child(if s.compact {
-                                        "16 spaces · swipe → for 8–16"
-                                    } else {
-                                        "16 spaces · racing camels go clockwise"
-                                    }),
-                            ),
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(hsla(if positive { 0x10B981 } else { 0xE11D48 }, 0.25))
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(if positive { 0x6EE7B7 } else { 0xFDA4AF }))
+                            .child(delta_txt),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .child(art(20., 18., Camel::racing(CamelColor::Blue), |bounds, camel, window| {
-                                        art::paint_camel(art::Pen::grounded(bounds), window, art::CamelLook::of(*camel), 0);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(8.5))
-                                            .text_color(hsla_of(art::INK, 0.7))
-                                            .child("racing"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .child(art(20., 18., Camel::crazy(CrazyColor::Black), |bounds, camel, window| {
-                                        art::paint_camel(art::Pen::grounded(bounds), window, art::CamelLook::of(*camel), 0);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(8.5))
-                                            .text_color(hsla_of(art::INK, 0.7))
-                                            .child("crazy · anti-clockwise"),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(row);
-
-        let behind = self.state.behind_start.clone();
-        let finished = self.state.finished.clone();
-        if !behind.is_empty() || !finished.is_empty() {
-            let mut strip = div().flex().flex_row().items_center().gap(px(8.)).px(px(6.));
-            if !behind.is_empty() {
-                strip = strip
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(art::INK, 0.75))
-                            .child("BEHIND THE LINE"),
-                    )
-                    .children(behind.iter().map(|camel| match camel {
-                        Camel::Racing { color } => color_chip(*color, None, 16.0),
-                        Camel::Crazy { color } => crazy_chip(*color, 16.0),
-                    }));
-            }
-            if !finished.is_empty() {
-                strip = strip
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(art::INK, 0.75))
-                            .child("FINISHED"),
-                    )
-                    .children(finished.iter().map(|camel| match camel {
-                        Camel::Racing { color } => color_chip(*color, None, 16.0),
-                        Camel::Crazy { color } => crazy_chip(*color, 16.0),
-                    }));
-            }
-            card = card.child(strip);
-        }
-
-        card.into_any_element()
-    }
-
-    fn gate_cell(&mut self, s: &Sizes, start: bool, _cx: &mut Context<Self>) -> AnyElement {
-        let h = s.space_h;
-        let art_h = h - s.label_h();
-        let label = if start { "START" } else { "FINISH" };
-        let accent = if start { art::WATER } else { 0xC63A3A };
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(s.gate_w))
-            .h(px(h))
-            .child(art(s.gate_w, art_h, start, |bounds, start, window| {
-                art::paint_gate(art::Pen::stretched(bounds), window, !*start);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(s.label_h()))
-                    .w_full()
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .rounded(px(4.))
-                            .bg(hsla_of(accent, 0.9))
-                            .text_size(px(8.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(art::CREAM, 0.95))
-                            .child(label),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn space_cell(
-        &mut self,
-        space: u8,
-        s: &Sizes,
-        armed_target: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let stack = self.state.camels_on(space).to_vec();
-        let tile = self.state.spectator_at(space).cloned();
-        let w = s.space_w;
-        let h = s.space_h;
-        let art_h = h - s.label_h();
-
-        let canvas_el = art(w, art_h, (space, stack, tile), |bounds, data, window| {
-            let plate = art::Pen::stretched(bounds);
-            art::paint_space(plate, window, data.0);
-            if let Some(tile) = &data.2 {
-                let sub = Bounds {
-                    origin: gpui::point(
-                        bounds.origin.x + px(1.0),
-                        bounds.origin.y + px(art_h_of(&bounds) * 0.52),
-                    ),
-                    size: gpui::size(px(f32::from(bounds.size.width) * 0.62), px(f32::from(bounds.size.height) * 0.46)),
-                };
-                art::paint_spectator(
-                    art::Pen::fit(sub),
-                    window,
-                    tile.boo,
-                    art::camel_color(CamelColor::Yellow),
-                );
-            }
-            let stack_bounds = Bounds {
-                origin: gpui::point(bounds.origin.x - px(3.0), bounds.origin.y),
-                size: gpui::size(
-                    px(f32::from(bounds.size.width) + 6.0),
-                    bounds.size.height,
-                ),
-            };
-            let pen = art::Pen::stacked(stack_bounds, data.1.len().max(1));
-            art::paint_stack(pen, window, &data.1);
-        });
-
-        let cell = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(w))
-            .h(px(h))
-            .rounded(px(8.))
-            .when(armed_target, |el| {
-                el.bg(hsla_of(0x6FC2B4, 0.28))
-                    .border_2()
-                    .border_color(hsla_of(0x2E6B72, 0.9))
-                    .border_dashed()
-            })
-            .child(canvas_el)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(s.label_h()))
-                    .w_full()
-                    .child(
-                        div()
-                            .px(px(7.))
-                            .rounded(px(4.))
-                            .bg(tone(art::BRASS))
-                            .border_1()
-                            .border_color(hsla_of(art::BRASS_DARK, 0.9))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(art::INK, 0.92))
-                            .child(format!("{space}")),
+                        chip_btn("btn-skip-cer", "Skip", 0x3A2C1E, art::CREAM).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.ceremony = None;
+                                cx.notify();
+                            }),
+                        ),
                     ),
             );
 
-        if armed_target {
-            let boo = self.spectator_armed.unwrap_or(false);
-            return cell
-                .id(("space", space as usize))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.fire(Command::PlaceSpectator { space, boo }, cx);
-                }))
-                .into_any_element();
-        }
-
-        cell.into_any_element()
+        Some(card.into_any_element())
     }
 
-    // -- action bar ---------------------------------------------------------
+    fn render_chronicle_drawer(&self, compact: bool) -> gpui::Stateful<Div> {
+        let standings = self.state.standings();
+        let mut d = panel(10.)
+            .id("chronicle-drawer")
+            .when(!compact, |x| {
+                x.w(px(260.)).flex_shrink_0().h_full().overflow_y_scroll()
+            })
+            .when(compact, |x| x.w_full().flex_shrink_0());
 
-    fn action_tile(&self, title: &str, sub: Option<String>, accent: u32, enabled: bool) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .px(px(10.))
-            .py(px(7.))
-            .rounded(px(9.))
-            .bg(if enabled {
-                hsla_of(accent, 0.92)
-            } else {
-                hsla_of(0xFFFFFF, 0.05)
+        d = d.child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hsla(art::CREAM, 0.6))
+                .child("CAMEL STANDINGS"),
+        );
+
+        let mut st_row = div().flex().flex_row().flex_wrap().gap(px(4.));
+        for (i, s) in standings.iter().enumerate() {
+            let col = logic::camel_css_hex(s.id);
+            st_row = st_row.child(
+                div()
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(hsla(col, 0.25))
+                    .border_1()
+                    .border_color(rgb(col))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("#{} {} S{}", i + 1, s.id.name(), s.space)),
+            );
+        }
+        d = d.child(st_row);
+
+        d = d.child(
+            div()
+                .mt(px(4.))
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hsla(art::CREAM, 0.6))
+                .child("DESERT CHRONICLE"),
+        );
+
+        for line in self.state.logs.iter().take(35) {
+            d = d.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(hsla(art::CREAM, 0.85))
+                    .child(line.clone()),
+            );
+        }
+        d
+    }
+
+    fn render_rules_drawer(&self, compact: bool) -> gpui::Stateful<Div> {
+        let rules = [
+            "• 4 actions per turn (pick 1):",
+            "  1) Shake Pyramid: take 1 of 5 tickets (+1💰 at leg end) & roll 1 die (1–3).",
+            "  2) Leg Bet: claim top tile (5/3/2/2). 1st pays printed, 2nd pays +1💰, 3rd+ pays −1💰.",
+            "  3) Cheer / Boo Tile: place, move, or flip on empty non-adjacent S2–S16. Earn +1💰 when hit! Cheer pushes +1 on top; Boo slips −1 UNDERNEATH.",
+            "  4) Finish Bet: secret Winner or Loser card (5 cards; duplicates allowed!). Correct pays 8/5/3/2/1; wrong pays −1💰.",
+            "• Grey Die: moves Black/White counter-clockwise. If 1 crazy camel carries a racing camel, it moves; if stacked together, top moves.",
+            "• Race ends when a camel crosses S16 OR a crazy camel crosses past S1.",
+        ];
+        let mut d = panel(10.)
+            .id("rules-drawer")
+            .when(!compact, |x| {
+                x.w(px(260.)).flex_shrink_0().h_full().overflow_y_scroll()
             })
-            .border_1()
-            .border_color(if enabled {
-                hsla_of(accent_light(accent), 0.8)
-            } else {
-                hsla_of(0xFFFFFF, 0.08)
-            })
+            .when(compact, |x| x.w_full().flex_shrink_0())
             .child(
                 div()
                     .text_size(px(11.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(if enabled {
-                        hsla_of(art::INK, 0.95)
-                    } else {
-                        hsla_of(art::CREAM, 0.35)
-                    })
-                    .child(title.to_uppercase()),
-            )
-            .when_some(sub, |el, sub| {
-                el.child(
-                    div()
-                        .text_size(px(8.5))
-                        .text_color(if enabled {
-                            hsla_of(art::INK, 0.65)
+                    .text_color(rgb(0xF5C469))
+                    .child("📖 CAMEL UP 2ND ED RULES"),
+            );
+        for line in rules {
+            d = d.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(hsla(art::CREAM, 0.88))
+                    .child(line),
+            );
+        }
+        d
+    }
+
+    fn render_replay_inspector(&self, rep: &ReplayHudState, compact: bool) -> gpui::Stateful<Div> {
+        panel(10.)
+            .id("replay-inspector")
+            .when(!compact, |x| {
+                x.w(px(280.)).flex_shrink_0().h_full().overflow_y_scroll()
+            })
+            .when(compact, |x| x.w_full().flex_shrink_0())
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xF5C469))
+                    .child(format!(
+                        "📋 Event #{} · {}",
+                        rep.seq,
+                        if rep.event_type.is_empty() {
+                            "—"
                         } else {
-                            hsla_of(art::CREAM, 0.28)
-                        })
-                        .child(sub),
-                )
-            })
-    }
-
-    fn action_bar(&mut self, s: &Sizes, cx: &mut Context<Self>) -> AnyElement {
-        let mine = self.is_my_turn();
-        let me = self.me_id();
-        let pyramid = logic::gate_pyramid(&self.state, mine);
-        let spectator = logic::gate_spectator(&self.state, mine);
-        let legal_spaces = logic::legal_spectator_spaces(&self.state, me.as_deref());
-        let armed = self.spectator_armed;
-
-        let reveal = self
-            .action_tile(
-                "Reveal a die",
-                Some(match pyramid.reason() {
-                    "" => format!("{} dice · {} tickets left", self.state.dice_in_pyramid.len(), self.state.pyramid_tickets_left),
-                    reason => reason.to_string(),
-                }),
-                art::TERRACOTTA,
-                pyramid.enabled,
-            )
-            .id("act-reveal")
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                if logic::gate_pyramid(&this.state, this.is_my_turn()).enabled {
-                    this.fire(
-                        Command::TakePyramidTicket {
-                            // server fills die + value; the echo comes back on the stream
-                            die: Die::Racing {
-                                color: CamelColor::Blue,
-                            },
-                            value: 1,
-                        },
-                        cx,
-                    );
-                }
-            }))
-            .flex_1()
-            .min_w(px(0.));
-
-        let cheer_enabled = spectator.enabled;
-        let cheer = self
-            .action_tile(
-                "Cheer tile +1",
-                Some(if armed == Some(false) {
-                    "tap a highlighted space".to_string()
-                } else if cheer_enabled {
-                    format!("{} legal spaces", legal_spaces.len())
-                } else {
-                    spectator.reason().to_string()
-                }),
-                0x2E6B72,
-                cheer_enabled,
-            )
-            .id("act-cheer")
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                if logic::gate_spectator(&this.state, this.is_my_turn()).enabled {
-                    this.arm_spectator(false, cx);
-                }
-            }))
-            .flex_1()
-            .min_w(px(0.));
-
-        let boo_enabled = spectator.enabled;
-        let boo = self
-            .action_tile(
-                "Boo tile −1",
-                Some(if armed == Some(true) {
-                    "tap a highlighted space".to_string()
-                } else if boo_enabled {
-                    "push the stack back".to_string()
-                } else {
-                    spectator.reason().to_string()
-                }),
-                0xB4453A,
-                boo_enabled,
-            )
-            .id("act-boo")
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                if logic::gate_spectator(&this.state, this.is_my_turn()).enabled {
-                    this.arm_spectator(true, cx);
-                }
-            }))
-            .flex_1()
-            .min_w(px(0.));
-
-        let hint = if let Some(boo) = armed {
-            format!(
-                "placing a {} tile — tap one of the {} highlighted spaces",
-                if boo { "boo" } else { "cheer" },
-                legal_spaces.len()
-            )
-        } else if mine {
-            "take a ticket, place a tile, reveal a die or bet overall — one action".to_string()
-        } else {
-            let who = self
-                .state
-                .current()
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "nobody".to_string());
-            format!("waiting for {who}")
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .p(px(8.))
-            .rounded(px(s.radius()))
-            .bg(hsla_of(art::TABLE_WARM, 0.95))
-            .border_1()
-            .border_color(hsla_of(0xFFFFFF, 0.07))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_stretch()
-                    .gap(px(6.))
-                    .w_full()
-                    .child(reveal)
-                    .child(cheer)
-                    .child(boo),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .min_w(px(0.))
-                    .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla_of(art::BRASS, 0.9))
-                                    .child(if armed.is_some() { "PLACING TILE" } else { "YOUR MOVE" }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(10.))
-                                    .text_color(hsla_of(art::CREAM, 0.75))
-                                    .child(hint),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.))
-                            .text_color(hsla_of(art::CREAM, 0.4))
-                            .child(self.status.clone()),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    // -- standings ----------------------------------------------------------
-
-    fn camel_tile(&self, camel: Camel, position: Option<usize>, s: &Sizes) -> AnyElement {
-        let (label, accent) = match camel {
-            Camel::Racing { color } => (camel_name(color).to_string(), camel_color(color)),
-            Camel::Crazy { color } => (
-                format!("{} crazy", crazy_name(color)),
-                crazy_color(color),
-            ),
-        };
-        let space = logic::camel_space(&self.state, camel);
-        let stack = if space > 0 && space <= TRACK_SPACES as i32 {
-            self.state.camels_on(space as u8).len()
-        } else {
-            0
-        };
-        let where_text = if space == 0 {
-            "behind the line".to_string()
-        } else if space > TRACK_SPACES as i32 {
-            "finished".to_string()
-        } else {
-            format!("space {space}")
-        };
-        let leader = position == Some(0);
-        let art_size = if s.compact { 34.0 } else { 40.0 };
-
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(1.))
-            .when(s.compact, |el| el.w(px(74.)).flex_none())
-            .when(!s.compact, |el| el.flex_1())
-            .p(px(4.))
-            .rounded(px(8.))
-            .bg(if leader {
-                hsla_of(art::BRASS, 0.22)
-            } else {
-                hsla_of(0xFFFFFF, 0.035)
-            })
-            .border_1()
-            .border_color(if leader {
-                hsla_of(art::BRASS, 0.75)
-            } else {
-                hsla_of(0xFFFFFF, 0.06)
-            })
-            .child(art(art_size, art_size * 0.86, camel, |bounds, camel, window| {
-                art::paint_camel(
-                    art::Pen::stacked(bounds, 1),
-                    window,
-                    art::CamelLook::of(*camel),
-                    0,
-                );
-            }))
-            .child(
-                div()
-                    .text_size(px(9.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(hsla_of(accent, 1.0))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .text_size(px(8.))
-                    .text_color(hsla_of(art::CREAM, 0.55))
-                    .child(where_text),
-            )
-            .child(
-                div()
-                    .text_size(px(7.5))
-                    .text_color(hsla_of(art::CREAM, 0.35))
-                    .child(if stack > 1 {
-                        format!("stack of {stack}")
-                    } else if camel.is_racing() {
-                        "on its own".to_string()
-                    } else {
-                        "anti-clockwise".to_string()
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn standings_panel(&mut self, s: &Sizes, _cx: &mut Context<Self>) -> AnyElement {
-        let ranking = self.state.ranking();
-        let mut tiles = div()
-            .id("standings")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(5.))
-            .w_full()
-            .when(s.compact, |el| el.overflow_x_scroll())
-            .when(!s.compact, |el| el.flex_1().min_h(px(0.)));
-        for (position, color) in ranking.iter().copied().enumerate() {
-            tiles = tiles.child(self.camel_tile(Camel::racing(color), Some(position), s));
-        }
-        tiles = tiles.child(
-            div()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(px(2.))
-                .px(px(2.))
-                .when(s.compact, |el| el.w(px(46.)).flex_none())
-                .child(
-                    div()
-                        .text_size(px(8.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(hsla_of(art::CREAM, 0.3))
-                        .child("CRAZY"),
-                ),
-        );
-        for color in CrazyColor::ALL {
-            tiles = tiles.child(self.camel_tile(Camel::crazy(color), None, s));
-        }
-
-        panel(s.radius())
-            .when(!s.compact, |el| el.flex_grow(2.).min_h(px(0.)).justify_center())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(panel_title("race standings · rankings ignore crazy camels"))
-                    .when(!s.compact, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(8.5))
-                                .text_color(hsla_of(art::CREAM, 0.4))
-                                .child("higher in a stack is further ahead"),
-                        )
-                    }),
-            )
-            .child(tiles)
-            .into_any_element()
-    }
-
-    fn bank_panel(&mut self, s: &Sizes) -> AnyElement {
-        let coin_item = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(1.))
-            .flex_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(px(0.))
-                    .child(art(40., 40., 1_u8, |bounds, value, window| {
-                        art::paint_ep_coin(art::Pen::fit(bounds), window, *value);
-                    }))
-                    .child(art(48., 48., 5_u8, |bounds, value, window| {
-                        art::paint_ep_coin(art::Pen::fit(bounds), window, *value);
-                    })),
-            )
-            .child(
-                div()
-                    .text_size(px(8.))
-                    .text_color(hsla_of(art::CREAM, 0.45))
-                    .child("EP coins · 1 and 5"),
-            );
-
-        let ticket_item = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(1.))
-            .flex_1()
-            .child(art(42., 54., art::BRASS, |bounds, accent, window| {
-                art::paint_ticket(art::Pen::stretched(bounds), window, *accent);
-            }))
-            .child(
-                div()
-                    .text_size(px(8.))
-                    .text_color(hsla_of(art::CREAM, 0.45))
-                    .child("pyramid ticket · 1 EP"),
-            );
-
-        let card_item = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(1.))
-            .flex_1()
-            .child(art(40., 50., 0x7B4CAE_u32, |bounds, accent, window| {
-                art::paint_finish_card(art::Pen::stretched(bounds), window, *accent);
-            }))
-            .child(
-                div()
-                    .text_size(px(8.))
-                    .text_color(hsla_of(art::CREAM, 0.45))
-                    .child("finish card · face down"),
-            );
-
-        panel(s.radius())
-            .child(panel_title("bank & accessories"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(px(6.))
-                    .child(coin_item)
-                    .child(ticket_item)
-                    .child(card_item),
-            )
-            .into_any_element()
-    }
-
-    // -- side column --------------------------------------------------------
-
-    fn side_column(&mut self, s: &Sizes, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("side-scroll")
-            .flex()
-            .flex_col()
-            .gap(px(s.pad))
-            .w(px(s.side_w))
-            .flex_none()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .child(self.betting_panel(s, cx))
-            .child(self.pyramid_panel(s, cx))
-            .child(self.piles_panel(s, cx))
-            .child(self.bank_panel(s))
-            .into_any_element()
-    }
-
-    fn betting_panel(&mut self, s: &Sizes, cx: &mut Context<Self>) -> AnyElement {
-        let mine = self.is_my_turn();
-        let mut rows = div().flex().flex_col().gap(px(6.));
-        for (color_index, color) in CamelColor::ALL.iter().copied().enumerate() {
-            let stack = self.state.ticket_stack(color).to_vec();
-            let top = stack.last().copied();
-            let gate = logic::gate_take_ticket(&self.state, color, mine);
-            let enabled = gate.enabled;
-            let remaining = stack.len();
-            let hex = camel_color(color);
-
-            let mut values = div().flex().flex_row().items_center().gap(px(3.));
-            for value in stack.iter().rev().skip(1) {
-                values = values.child(ticket_label(*value, 16.0));
-            }
-            if stack.len() <= 1 {
-                values = values.child(
-                    div()
-                        .text_size(px(8.5))
-                        .text_color(hsla_of(art::CREAM, 0.35))
-                        .child("last one"),
-                );
-            }
-
-            let take = div()
-                .px(px(9.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .bg(if enabled {
-                    hsla_of(hex, 0.95)
-                } else {
-                    hsla_of(0xFFFFFF, 0.06)
-                })
-                .border_1()
-                .border_color(hsla_of(hex, if enabled { 0.9 } else { 0.2 }))
-                .text_size(px(9.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(if enabled {
-                    ink_on(hex)
-                } else {
-                    hsla_of(art::CREAM, 0.3)
-                })
-                .child("TAKE")
-                .id(("take", color_index))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    if logic::gate_take_ticket(&this.state, color, this.is_my_turn()).enabled {
-                        this.fire(Command::TakeLegTicket { color }, cx);
-                    }
-                }));
-
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .p(px(4.))
-                    .rounded(px(8.))
-                    .bg(hsla_of(0xFFFFFF, 0.03))
-                    .child(art(50., 42., (hex, remaining), |bounds, data, window| {
-                        art::paint_tent(
-                            art::Pen::stretched(bounds),
-                            window,
-                            data.0,
-                            data.1,
-                        );
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla_of(hex, 1.0))
-                                    .child(camel_name(color)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(8.5))
-                                    .text_color(hsla_of(art::CREAM, 0.45))
-                                    .child(format!(
-                                        "{} value · {} left",
-                                        top.map(|v| v.to_string()).unwrap_or_else(|| "–".into()),
-                                        remaining
-                                    )),
-                            )
-                            .child(values),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap(px(2.))
-                            .child(take)
-                            .when(!enabled, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(8.))
-                                        .text_color(hsla_of(art::CREAM, 0.4))
-                                        .child(gate.reason().to_string()),
-                                )
-                            }),
-                    ),
-            );
-        }
-
-        panel(s.radius())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(panel_title("leg tickets · 5 tents"))
-                    .child(pill(format!("{} left", self.state.held.len()), art::BRASS, false)),
-            )
-            .child(rows)
-            .into_any_element()
-    }
-
-    fn pyramid_panel(&mut self, s: &Sizes, _cx: &mut Context<Self>) -> AnyElement {
-        let dice = self.state.dice_in_pyramid.clone();
-        let revealed = self.state.revealed.clone();
-        let last = revealed.last().cloned();
-        let glow = if self.state.pyramid_tickets_left > 0 { 1.0 } else { 0.55 };
-
-        let mut dice_row = div().flex().flex_row().items_center().gap(px(3.)).flex_wrap();
-        for die in &dice {
-            let (hex, value) = match die {
-                Die::Racing { color } => (camel_color(*color), 2u8),
-                Die::Grey { .. } => (0x8D8A84, 5u8),
-            };
-            dice_row = dice_row.child(art(22., 22., (hex, value), |bounds, data, window| {
-                art::paint_die(art::Pen::fit(bounds), window, data.0, data.1, data.0 == 0x8D8A84);
-            }));
-        }
-        if dice.is_empty() {
-            dice_row = dice_row.child(
-                div()
-                    .text_size(px(9.))
-                    .text_color(hsla_of(art::CREAM, 0.4))
-                    .child("empty"),
-            );
-        }
-
-        let mut revealed_row = div().flex().flex_row().items_center().gap(px(4.)).flex_wrap();
-        for revealed_die in &revealed {
-            let (label, hex) = match revealed_die.die {
-                Die::Racing { color } => (format!("{}{}", camel_name(color), revealed_die.value), camel_color(color)),
-                Die::Grey { .. } => (format!("grey {}", revealed_die.value), 0x8D8A84),
-            };
-            revealed_row = revealed_row.child(
-                div()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(4.))
-                    .bg(hsla_of(hex, 0.85))
-                    .text_size(px(8.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(ink_on(hex))
-                    .child(label),
-            );
-        }
-
-        panel(s.radius())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(panel_title("dice pyramid"))
-                    .child(pill(
-                        format!("{} tickets", self.state.pyramid_tickets_left),
-                        art::TERRACOTTA,
-                        false,
+                            &rep.event_type
+                        }
                     )),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(art(104., 96., glow, |bounds, glow, window| {
-                        art::paint_pyramid(art::Pen::fit(bounds), window, *glow);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla_of(art::CREAM, 0.5))
-                                    .child(format!("INSIDE · {}", dice.len())),
-                            )
-                            .child(dice_row)
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla_of(art::CREAM, 0.5))
-                                    .child("ROLLED THIS LEG"),
-                            )
-                            .child(revealed_row),
-                    ),
+                    .text_size(px(10.))
+                    .text_color(hsla(art::CREAM, 0.7))
+                    .child(format!(
+                        "Actor: {} · Checkpoints: {}",
+                        rep.event_actor,
+                        rep.checkpoints.len()
+                    )),
             )
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .text_color(hsla_of(art::CREAM, 0.6))
-                    .child(match last {
-                        Some(die) => format!(
-                            "last roll: {} → {}",
-                            logic::describe_die(die.die),
-                            die.value
-                        ),
-                        None => "no dice revealed yet this leg".to_string(),
-                    }),
+                    .p(px(6.))
+                    .rounded(px(6.))
+                    .bg(hsla(0x0E0905, 0.85))
+                    .text_size(px(10.))
+                    .text_color(rgb(0xCBD5E1))
+                    .child(rep.event_payload_pretty.clone()),
             )
-            .into_any_element()
     }
 
-    fn piles_panel(&mut self, s: &Sizes, cx: &mut Context<Self>) -> AnyElement {
-        let winner = self.pile_card(OverallKind::Winner, s, cx);
-        let loser = self.pile_card(OverallKind::Loser, s, cx);
-        panel(s.radius())
-            .child(panel_title("overall race bets"))
-            .child(div().flex().flex_row().gap(px(6.)).child(winner).child(loser))
-            .into_any_element()
-    }
-
-    fn pile_card(
-        &mut self,
-        kind: OverallKind,
-        _s: &Sizes,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (title, accent, bets, marker) = match kind {
-            OverallKind::Winner => (
-                "WINNER PILE",
-                0x3E8F62,
-                self.state.winner_bets.clone(),
-                "▲",
-            ),
-            OverallKind::Loser => ("LOSER PILE", 0xB4453A, self.state.loser_bets.clone(), "▼"),
-        };
-        let hand = logic::bettable_colors(&self.state, self.me_id().as_deref());
-
-        let cards: Vec<AnyElement> = bets
-            .iter()
-            .map(|bet| {
-                let hex = camel_color(bet.color);
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(20.))
-                    .h(px(26.))
-                    .rounded(px(4.))
-                    .bg(hsla_of(art::CREAM, 0.9))
-                    .border_1()
-                    .border_color(hsla_of(hex, 0.8))
-                    .text_size(px(8.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(hsla_of(hex, 0.95))
-                    .child("?")
-                    .into_any_element()
-            })
-            .collect();
-
-        let mut hand_row = div().flex().flex_row().items_center().gap(px(3.)).flex_wrap();
-        for (slot, color) in hand.iter().copied().enumerate() {
-            let chip_id = match kind {
-                OverallKind::Winner => ("bet-win", slot),
-                OverallKind::Loser => ("bet-lose", slot),
-            };
-            hand_row = hand_row.child(
-                div()
-                    .id(chip_id)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        if logic::gate_bet(&this.state, this.is_my_turn(), color).enabled {
-                            this.fire(Command::BetOverall { kind, color }, cx);
-                        }
-                    }))
-                    .child(color_chip(color, None, 16.0)),
-            );
-        }
-        if hand.is_empty() {
-            hand_row = hand_row.child(
-                div()
-                    .text_size(px(8.))
-                    .text_color(hsla_of(art::CREAM, 0.35))
-                    .child("no cards"),
-            );
+    fn render_bottom_bar(&self, _compact: bool, cx: &mut Context<Self>) -> Div {
+        if let Some(ref rep) = self.replay {
+            return self.render_replay_scrubber(rep, cx);
         }
 
-        div()
+        let mut dock = div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .flex_1()
-            .min_w(px(0.))
-            .p(px(6.))
-            .rounded(px(8.))
-            .bg(hsla_of(accent, 0.14))
-            .border_1()
-            .border_color(hsla_of(accent, 0.5))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .text_size(px(9.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla_of(accent_light(accent), 1.0))
-                            .child(format!("{marker} {title}")),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .text_color(hsla_of(art::CREAM, 0.55))
-                            .child(format!("{}", bets.len())),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.))
-                    .h(px(28.))
-                    .children(cards),
-            )
-            .child(
-                div()
-                    .text_size(px(8.))
-                    .text_color(hsla_of(art::CREAM, 0.4))
-                    .child("bet a finish card"),
-            )
-            .child(hand_row)
-            .into_any_element()
-    }
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(8.))
+            .bg(hsla(0x160F09, 0.96))
+            .border_t_1()
+            .border_color(hsla(0xF5B956, 0.28));
 
-    fn log_panel(&mut self, s: &Sizes) -> AnyElement {
-        let lines: Vec<String> = self.log.iter().rev().take(10).cloned().collect();
-        let mut list = div().flex().flex_col().gap(px(2.));
-        for (index, line) in lines.iter().enumerate() {
-            list = list.child(
+        // Turn Banner + Live Countdown
+        let turn_text = if self.state.phase == Phase::Finished {
+            if let Some(ref fs) = self.state.final_standings {
+                let winners: Vec<&str> = fs
+                    .iter()
+                    .filter(|r| r.rank == 1)
+                    .map(|r| r.name.as_str())
+                    .collect();
+                let coins = fs.first().map(|r| r.coins).unwrap_or(0);
+                if winners.len() > 1 {
+                    format!("🏆 Tie! {} share victory ({coins}💰)", winners.join(" & "))
+                } else if let Some(w) = winners.first() {
+                    format!("🏆 {w} wins the Camel Cup ({coins}💰)!")
+                } else {
+                    "🏆 Race Finished!".to_string()
+                }
+            } else {
+                "🏆 Race Finished!".to_string()
+            }
+        } else if self.state.phase == Phase::Lobby {
+            "Lobby open — waiting for host to start the race".to_string()
+        } else if let Some(cur) = self.state.current_player() {
+            let ch = character_of(cur.seat);
+            if self.can_act() {
+                format!("✨ Your turn — {} {}!", ch.icon, cur.name)
+            } else if self.meta.you.spectating {
+                format!("👁️ Spectating · {} {}'s turn", ch.icon, cur.name)
+            } else {
+                format!("⏳ {} {}'s turn", ch.icon, cur.name)
+            }
+        } else {
+            self.status.clone()
+        };
+
+        let countdown = self.meta.turn_deadline_ms.and_then(|dl| {
+            if self.state.phase != Phase::Playing || self.state.game_over {
+                return None;
+            }
+            let rem = (dl as f64 - self.now_ms).max(0.0) as u64;
+            Some(format!("⏱ {}", format_countdown(rem)))
+        });
+
+        let mut banner = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(8.))
-                            .text_color(hsla_of(art::CREAM, 0.25))
-                            .child(format!("{:02}", lines.len() - index)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_size(px(9.))
-                            .text_color(hsla_of(art::CREAM, if index == 0 { 0.85 } else { 0.5 }))
-                            .child(line.clone()),
-                    ),
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(if self.can_act() {
+                        0xFACC15
+                    } else {
+                        art::CREAM
+                    }))
+                    .child(turn_text),
+            );
+
+        if let Some(cd) = countdown {
+            banner = banner.child(
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .bg(hsla(0xF59E0B, 0.22))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFDE68A))
+                    .child(cd),
+            );
+        } else {
+            banner = banner.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(hsla(art::CREAM, 0.55))
+                    .child(self.status.clone()),
             );
         }
-        if lines.is_empty() {
-            list = list.child(
-                div()
-                    .text_size(px(9.))
-                    .text_color(hsla_of(art::CREAM, 0.35))
-                    .child("nothing yet"),
-            );
+        dock = dock.child(banner);
+
+        // Post-game dock
+        if self.state.phase == Phase::Finished {
+            let mut post_row = div().flex().flex_row().flex_wrap().gap(px(8.));
+            if self.meta.you.is_host || self.meta.you.is_admin || self.meta.solo_mode {
+                post_row = post_row.child(
+                    chip_btn("btn-reset-round", "🐪 Open Table for New Round", 0xE8C060, 0x1E140A)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                            this.emit(UiIntent::ResetRound);
+                        })),
+                );
+            }
+            if !self.meta.solo_mode {
+                post_row = post_row.child(
+                    chip_btn("btn-post-admin", "🛡️ Admin Console", 0x38281A, 0xFDE68A)
+                        .border_1()
+                        .border_color(hsla(0xF5B956, 0.4))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                            this.emit(UiIntent::OpenAdmin);
+                        })),
+                );
+            }
+            return dock.child(post_row);
         }
 
-        panel(s.radius())
-            .when(!s.compact, |el| el.flex_1().min_h(px(0.)))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(panel_title("event log"))
-                    .child(
-                        div()
-                            .text_size(px(8.5))
-                            .text_color(hsla_of(art::CREAM, 0.35))
-                            .child(format!("seq {}", self.state.seq)),
-                    ),
-            )
-            .child(list)
-            .into_any_element()
-    }
-}
+        // Inline Single-Row Action Tray (when expanded)
+        if self.can_act() {
+            match self.tray {
+                ActionTray::LegBet => {
+                    let mut tray = div().flex().flex_row().flex_wrap().items_center().gap(px(6.));
+                    for (i, cid) in CamelColor::ALL.into_iter().enumerate() {
+                        if let Some(&val) = self.state.leg_tiles.get(&cid).and_then(|v| v.first()) {
+                            let bg = logic::camel_css_hex(cid);
+                            let fg = if cid == CamelColor::Yellow {
+                                0x1E140A
+                            } else {
+                                0xFFFFFF
+                            };
+                            tray = tray.child(
+                                chip_btn(("tray-leg", i), format!("{} ({val}💰)", cid.name()), bg, fg)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.emit(UiIntent::GameAction(Action::LegBet {
+                                            camel_id: cid,
+                                        }));
+                                        this.tray = ActionTray::None;
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                    }
+                    dock = dock.child(tray);
+                }
+                ActionTray::DesertTile => {
+                    let mut tray = div().flex().flex_row().flex_wrap().items_center().gap(px(6.));
+                    let is_oasis = self.tile_side == DesertTileType::Oasis;
+                    tray = tray
+                        .child(
+                            chip_btn(
+                                "tile-cheer",
+                                "📣 Cheer (+1)",
+                                if is_oasis { 0x059669 } else { 0x2A2018 },
+                                0xFFFFFF,
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.tile_side = DesertTileType::Oasis;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            chip_btn(
+                                "tile-boo",
+                                "👎 Boo (−1)",
+                                if !is_oasis { 0xBE123C } else { 0x2A2018 },
+                                0xFFFFFF,
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.tile_side = DesertTileType::Mirage;
+                                cx.notify();
+                            })),
+                        );
 
-fn art_h_of(bounds: &Bounds<gpui::Pixels>) -> f32 {
-    f32::from(bounds.size.height)
+                    // One-click flip shortcut if player already placed a tile!
+                    if let Some((sp, cur_type)) = self.my_placed_tile() {
+                        let flipped = match cur_type {
+                            DesertTileType::Oasis => DesertTileType::Mirage,
+                            DesertTileType::Mirage => DesertTileType::Oasis,
+                        };
+                        tray = tray.child(
+                            chip_btn(
+                                "tile-flip",
+                                format!("🔄 Flip S{}", sp + 1),
+                                0xD97706,
+                                0x1E140A,
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.emit(UiIntent::GameAction(Action::DesertTile {
+                                    space_idx: sp,
+                                    tile_type: flipped,
+                                }));
+                                this.tray = ActionTray::None;
+                                cx.notify();
+                            })),
+                        );
+                    }
+
+                    let side = self.tile_side;
+                    for sp in self.valid_tile_spaces() {
+                        tray = tray.child(
+                            div()
+                                .id(("tile-sp", sp))
+                                .px(px(6.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .bg(hsla(0x10B981, 0.28))
+                                .border_1()
+                                .border_color(rgb(0x10B981))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .cursor_pointer()
+                                .child(format!("S{}", sp + 1))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.emit(UiIntent::GameAction(Action::DesertTile {
+                                        space_idx: sp,
+                                        tile_type: side,
+                                    }));
+                                    this.tray = ActionTray::None;
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    dock = dock.child(tray);
+                }
+                ActionTray::RaceBet => {
+                    let cards_left = self
+                        .active_player()
+                        .map(|p| p.race_cards_left)
+                        .unwrap_or(0);
+                    let is_win = self.bet_type == BetType::Winner;
+                    let mut tray = div().flex().flex_row().flex_wrap().items_center().gap(px(6.));
+                    tray = tray
+                        .child(
+                            chip_btn(
+                                "rb-win",
+                                "🥇 Winner",
+                                if is_win { 0xD97706 } else { 0x2A2018 },
+                                0xFFFFFF,
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.bet_type = BetType::Winner;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            chip_btn(
+                                "rb-lose",
+                                "🐢 Loser",
+                                if !is_win { 0xBE123C } else { 0x2A2018 },
+                                0xFFFFFF,
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.bet_type = BetType::Loser;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(hsla(art::CREAM, 0.7))
+                                .child(format!("{cards_left}/5 left (duplicates ok)")),
+                        );
+
+                    if cards_left > 0 {
+                        let bt = self.bet_type;
+                        for (i, cid) in CamelColor::ALL.into_iter().enumerate() {
+                            let bg = logic::camel_css_hex(cid);
+                            let fg = if cid == CamelColor::Yellow {
+                                0x1E140A
+                            } else {
+                                0xFFFFFF
+                            };
+                            tray = tray.child(
+                                chip_btn(("rb-cam", i), cid.name(), bg, fg).on_click(
+                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.emit(UiIntent::GameAction(Action::RaceBet {
+                                            camel_id: cid,
+                                            bet_type: bt,
+                                        }));
+                                        this.tray = ActionTray::None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            );
+                        }
+                    }
+                    dock = dock.child(tray);
+                }
+                ActionTray::None => {}
+            }
+        }
+
+        // 4 Main Gameplay Buttons
+        if self.state.phase == Phase::Playing {
+            let enabled = self.can_act();
+            let tile_lbl = match self.my_placed_tile() {
+                Some((sp, _)) => format!("📣 Move Tile S{}", sp + 1),
+                None => "📣 Cheer / Boo".to_string(),
+            };
+            let mut row = div().flex().flex_row().flex_wrap().gap(px(6.));
+
+            let shake = chip_btn(
+                "dock-shake",
+                "🎲 Shake (+1🎟)",
+                if enabled { 0xE8C060 } else { 0x33271D },
+                if enabled { 0x1E140A } else { 0x7A6A58 },
+            );
+            let shake = if enabled {
+                shake.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.tray = ActionTray::None;
+                    this.emit(UiIntent::GameAction(Action::Shake));
+                    cx.notify();
+                }))
+            } else {
+                shake
+            };
+
+            let leg_btn = chip_btn(
+                "dock-leg",
+                "🎟️ Leg Bet",
+                if !enabled {
+                    0x33271D
+                } else if self.tray == ActionTray::LegBet {
+                    0x2563EB
+                } else {
+                    0x3A2C1E
+                },
+                if enabled { 0xFEF3C7 } else { 0x7A6A58 },
+            );
+            let leg_btn = if enabled {
+                leg_btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.tray = if this.tray == ActionTray::LegBet {
+                        ActionTray::None
+                    } else {
+                        ActionTray::LegBet
+                    };
+                    cx.notify();
+                }))
+            } else {
+                leg_btn
+            };
+
+            let tile_btn = chip_btn(
+                "dock-tile",
+                tile_lbl,
+                if !enabled {
+                    0x33271D
+                } else if self.tray == ActionTray::DesertTile {
+                    0x059669
+                } else {
+                    0x3A2C1E
+                },
+                if enabled { 0xFEF3C7 } else { 0x7A6A58 },
+            );
+            let tile_btn = if enabled {
+                tile_btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.tray = if this.tray == ActionTray::DesertTile {
+                        ActionTray::None
+                    } else {
+                        ActionTray::DesertTile
+                    };
+                    cx.notify();
+                }))
+            } else {
+                tile_btn
+            };
+
+            let race_btn = chip_btn(
+                "dock-race",
+                "🏆 Finish Bet",
+                if !enabled {
+                    0x33271D
+                } else if self.tray == ActionTray::RaceBet {
+                    0x9333EA
+                } else {
+                    0x3A2C1E
+                },
+                if enabled { 0xFEF3C7 } else { 0x7A6A58 },
+            );
+            let race_btn = if enabled {
+                race_btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.tray = if this.tray == ActionTray::RaceBet {
+                        ActionTray::None
+                    } else {
+                        ActionTray::RaceBet
+                    };
+                    cx.notify();
+                }))
+            } else {
+                race_btn
+            };
+
+            row = row.child(shake).child(leg_btn).child(tile_btn).child(race_btn);
+            dock = dock.child(row);
+        }
+
+        dock
+    }
+
+    fn render_replay_scrubber(&self, rep: &ReplayHudState, cx: &mut Context<Self>) -> Div {
+        let first = rep.pruned_before.max(rep.first_seq).max(1);
+        let last = rep.last_seq.max(first);
+        let pct = if last > first {
+            ((rep.seq.saturating_sub(first)) as f32 / (last - first) as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let mut bar = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(8.))
+            .bg(hsla(0x160F09, 0.96))
+            .border_t_1()
+            .border_color(hsla(0xF5B956, 0.35));
+
+        bar = bar.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xFDE68A))
+                        .child(format!(
+                            "🎞️ Seq {} / {} · {}",
+                            rep.seq, rep.last_seq, rep.event_type
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(hsla(art::CREAM, 0.65))
+                        .child(format!("Checkpoints: {}", rep.checkpoints.len())),
+                ),
+        );
+
+        // Progress strip with clickable jump steps
+        let mut ticks = div()
+            .w_full()
+            .h(px(14.))
+            .rounded(px(7.))
+            .bg(hsla(0xFFFFFF, 0.08))
+            .flex()
+            .flex_row()
+            .overflow_hidden();
+        let steps = 20usize;
+        for i in 0..steps {
+            let target = first + ((last - first) * (i as u64 + 1)) / (steps as u64);
+            let filled = ((i as f32 + 0.5) / steps as f32) <= pct;
+            ticks = ticks.child(
+                div()
+                    .id(("scrub-seg", i))
+                    .flex_1()
+                    .h_full()
+                    .cursor_pointer()
+                    .bg(if filled {
+                        hsla(0xE8C060, 1.0)
+                    } else {
+                        hsla(0xFFFFFF, 0.04)
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                        this.emit(UiIntent::ReplaySeek(target));
+                    })),
+            );
+        }
+        bar = bar.child(ticks);
+
+        // Transport buttons
+        let controls = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(
+                chip_btn("rep-start", "⏮ Start", 0x38281A, art::CREAM).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, _| {
+                        this.emit(UiIntent::ReplaySeek(first));
+                    },
+                )),
+            )
+            .child(
+                chip_btn("rep-prev", "◀ Prev", 0x38281A, art::CREAM).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, _| {
+                        this.emit(UiIntent::ReplayStep(-1));
+                    },
+                )),
+            )
+            .child(
+                chip_btn(
+                    "rep-play",
+                    if rep.playing { "⏸ Pause" } else { "▶ Play" },
+                    0xE8C060,
+                    0x1E140A,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                    this.emit(UiIntent::ReplayPlayToggle);
+                })),
+            )
+            .child(
+                chip_btn("rep-next", "Next ▶", 0x38281A, art::CREAM).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, _| {
+                        this.emit(UiIntent::ReplayStep(1));
+                    },
+                )),
+            )
+            .child(
+                chip_btn("rep-end", "End ⏭", 0x38281A, art::CREAM).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, _| {
+                        this.emit(UiIntent::ReplaySeek(last));
+                    },
+                )),
+            );
+
+        bar.child(controls)
+    }
 }

@@ -1,623 +1,996 @@
-//! Append-only, hash-chained JSONL event store.
+//! Multi-table file-per-event hash-chained event store (100% compatible with
+//! `camelup-v2` on-disk layout):
 //!
-//! One file per room at `$CAMELUP_DATA/rooms/<room>.jsonl`. Lines are only ever
-//! appended (`O_APPEND`, one JSON object per line, `fsync` after each batch) and
-//! never rewritten, so the file *is* the audit trail.
-//!
-//! Line shape (field order below is also the serialised order):
-//!
-//! ```json
-//! {"seq":1,"ts":1795858000000,"actor":"p1","prev_hash":"00…00","hash":"…","event":{…}}
+//! ```text
+//! <data>/tables/<tableId>/events/000001-<TYPE>-<hash12>.json
+//! <data>/tables/<tableId>/snapshots/000050.json
+//! <data>/tables/<tableId>/index.json
+//! <data>/tables/<tableId>/state.json
+//! <data>/index/tables.json
+//! <data>/index/tokens.json
+//! <data>/important-events/000001-<TYPE>-<hash12>.json
+//! <data>/audit.log
 //! ```
-//!
-//! `hash = sha256(prev_hash || canonical_json({seq,ts,actor,event}))`, lowercase
-//! hex. `prev_hash` of the first line is 64 zeros. `canonical_json` is
-//! `serde_json`'s deterministic object encoding (keys sorted, no whitespace).
-//!
-//! A room whose chain does not verify is marked *broken* at load time: the
-//! server refuses to serve it rather than guessing at the missing history.
 
-use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 
-use camelup_core::{apply, Event, EventPayload, State};
+use anyhow::{bail, Context, Result};
+use camelup_core::{
+    apply, canonical_json, compute_event_hash, sha256_hex, verify_stored_event, GameEvent, Phase,
+    SeatKind, State, StoredEvent, GENESIS_HASH,
+};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use thiserror::Error;
-use tokio::sync::{broadcast, Mutex};
+use serde_json::{json, Value};
 
-/// `prev_hash` of the very first event in a room log.
-pub const GENESIS_PREV_HASH: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+use crate::auth::now_ms;
 
-/// How many events a slow SSE subscriber may fall behind before it is told to
-/// resubscribe (`RecvError::Lagged`). Lagging clients re-fetch `/api/events`.
-pub const BROADCAST_CAPACITY: usize = 512;
+const SEQ_WIDTH: usize = 6;
+const CHECKPOINT_EVERY: u64 = 50;
 
-/// Longest accepted room id; keeps file names sane.
-pub const MAX_ROOM_NAME: usize = 64;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatSummary {
+    pub seat: usize,
+    #[serde(default)]
+    pub kind: SeatKind,
+    #[serde(default)]
+    pub name: String,
+}
 
-/// One durable line of a room log.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredEvent {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableSummary {
+    pub table_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub share_token: Option<String>,
+    #[serde(default)]
+    pub token_expires_at: u64,
+    #[serde(default)]
+    pub token_revoked: bool,
+    #[serde(default)]
+    pub phase: Phase,
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default)]
     pub seq: u64,
-    pub ts: i64,
-    pub actor: String,
+    #[serde(default)]
+    pub seat_count: usize,
+    #[serde(default)]
+    pub ai_count: usize,
+    #[serde(default = "default_timeout")]
+    pub turn_timeout_sec: u32,
+    #[serde(default)]
+    pub players: Vec<String>,
+    #[serde(default)]
+    pub seats: Vec<SeatSummary>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn default_timeout() -> u32 {
+    60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenRecord {
+    pub table_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoundRef {
+    pub round: u32,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableIndex {
+    #[serde(default)]
+    pub table_id: String,
+    #[serde(default)]
+    pub first_seq: u64,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub checkpoints: Vec<u64>,
+    #[serde(default)]
+    pub rounds: Vec<RoundRef>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotFile {
+    #[serde(default)]
+    table_id: Option<String>,
+    seq: u64,
+    hash: String,
+    #[serde(default)]
+    last_ts: u64,
+    #[serde(default)]
+    updated_at: u64,
+    state: State,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportantEvent {
+    pub seq: u64,
+    pub ts: u64,
+    pub protected: bool,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub data: Value,
     pub prev_hash: String,
     pub hash: String,
-    pub event: EventPayload,
 }
 
-impl StoredEvent {
-    /// The domain view of this line, as folded by `camelup_core::apply`.
-    pub fn to_event(&self) -> Event {
-        Event {
-            seq: self.seq,
-            ts: self.ts,
-            actor: self.actor.clone(),
-            payload: self.event.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Error)]
-pub enum StoreError {
-    #[error("unknown room: {0}")]
-    RoomNotFound(String),
-    #[error("invalid room name: {0:?}")]
-    InvalidRoomName(String),
-    #[error("room {room} log is not a valid hash chain: {reason}")]
-    BrokenChain { room: String, reason: String },
-    #[error("event store io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("event store json error: {0}")]
-    Json(#[from] serde_json::Error),
-}
-
-/// Result of loading one room from disk.
 #[derive(Debug, Clone)]
-pub struct RoomLoad {
-    pub events: usize,
-    pub broken: Option<String>,
+pub struct LoadedTable {
+    pub state: State,
+    pub seq: u64,
+    pub hash: String,
+    pub last_ts: u64,
+    pub recent_events: Vec<StoredEvent>,
+    pub gapped: bool,
 }
 
-/// Room ids end up in file names, so they are restricted to an unambiguous,
-/// traversal-free alphabet.
-pub fn validate_room_name(name: &str) -> Result<(), StoreError> {
-    let ok = !name.is_empty()
-        && name.len() <= MAX_ROOM_NAME
-        && name != "."
-        && name != ".."
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if ok {
-        Ok(())
-    } else {
-        Err(StoreError::InvalidRoomName(name.to_string()))
-    }
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayEventSummary {
+    pub seq: u64,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub payload: Value,
+    pub ts: u64,
+    pub actor: String,
 }
 
-/// `sha256(prev_hash || canonical_json({seq,ts,actor,event}))`, lowercase hex.
-pub fn event_digest(prev_hash: &str, seq: u64, ts: i64, actor: &str, event: &EventPayload) -> String {
-    let canonical = serde_json::json!({
-        "seq": seq,
-        "ts": ts,
-        "actor": actor,
-        "event": event,
-    });
-    let bytes = serde_json::to_vec(&canonical).expect("event payload always serialises");
-    let mut hasher = Sha256::new();
-    hasher.update(prev_hash.as_bytes());
-    hasher.update(&bytes);
-    hex_lower(&hasher.finalize())
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayResult {
+    pub table_id: String,
+    pub seq: u64,
+    pub requested_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub pruned_before: u64,
+    pub checkpoints: Vec<u64>,
+    pub state: State,
+    pub event: Option<ReplayEventSummary>,
 }
 
-pub fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-/// Read a room log and verify every line before trusting it.
-///
-/// A missing file is an empty (valid) chain. Any parse error, sequence gap,
-/// `prev_hash` mismatch or hash mismatch is a hard error — the caller then
-/// refuses to serve the room.
-pub fn verify_chain(path: &Path, room: &str) -> Result<Vec<StoredEvent>, StoreError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err.into()),
-    };
-
-    let mut events: Vec<StoredEvent> = Vec::new();
-    let mut prev = GENESIS_PREV_HASH.to_string();
-
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let lineno = index + 1;
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let stored: StoredEvent = serde_json::from_str(&line).map_err(|err| StoreError::BrokenChain {
-            room: room.to_string(),
-            reason: format!("line {lineno}: malformed JSON ({err})"),
-        })?;
-
-        let expected_seq = events.len() as u64 + 1;
-        if stored.seq != expected_seq {
-            return Err(StoreError::BrokenChain {
-                room: room.to_string(),
-                reason: format!(
-                    "line {lineno}: seq {} does not follow {}",
-                    stored.seq,
-                    expected_seq - 1
-                ),
-            });
-        }
-        if stored.prev_hash != prev {
-            return Err(StoreError::BrokenChain {
-                room: room.to_string(),
-                reason: format!(
-                    "line {lineno}: prev_hash {} does not match previous hash {prev}",
-                    stored.prev_hash
-                ),
-            });
-        }
-        let digest = event_digest(
-            &stored.prev_hash,
-            stored.seq,
-            stored.ts,
-            &stored.actor,
-            &stored.event,
-        );
-        if digest != stored.hash {
-            return Err(StoreError::BrokenChain {
-                room: room.to_string(),
-                reason: format!(
-                    "line {lineno}: stored hash {} does not match recomputed {digest}",
-                    stored.hash
-                ),
-            });
-        }
-
-        prev = stored.hash.clone();
-        events.push(stored);
-    }
-
-    Ok(events)
-}
-
-/// Fold a verified log into a state, trusting the log's own sequence numbers.
-pub fn replay_state(room: &str, events: &[StoredEvent]) -> State {
-    let domain: Vec<Event> = events.iter().map(StoredEvent::to_event).collect();
-    let mut state = camelup_core::replay(room, &domain);
-    if let Some(last) = events.last() {
-        if state.seq < last.seq {
-            state.seq = last.seq;
-        }
-    }
-    state
-}
-
-/// A snapshot of one room, cheap to clone for a response body.
 #[derive(Debug, Clone)]
-pub struct Snapshot {
-    pub room: String,
-    pub events: Vec<StoredEvent>,
-    pub state: State,
+struct CacheEntry {
+    state: State,
+    seq: u64,
+    hash: String,
+    last_ts: u64,
+    events: Vec<StoredEvent>,
+    gapped: bool,
 }
 
-impl Snapshot {
-    pub fn seq(&self) -> u64 {
-        self.state.seq
-    }
-}
-
-#[derive(Debug)]
-pub struct RoomInner {
-    pub room: String,
-    pub path: PathBuf,
-    pub events: Vec<StoredEvent>,
-    pub state: State,
-    pub broken: Option<String>,
-}
-
-impl RoomInner {
-    fn last_hash(&self) -> String {
-        self.events
-            .last()
-            .map(|event| event.hash.clone())
-            .unwrap_or_else(|| GENESIS_PREV_HASH.to_string())
-    }
-
-    fn next_seq(&self) -> u64 {
-        self.events.last().map(|event| event.seq + 1).unwrap_or(1)
-    }
-
-    /// Highest sequence number appended so far (0 for an empty log).
-    pub fn last_seq(&self) -> u64 {
-        self.events.last().map(|event| event.seq).unwrap_or(0)
-    }
-
-    /// Append one batch of payloads as chained lines.
-    ///
-    /// The bytes hit disk (and are `fsync`ed) before the in-memory state is
-    /// advanced, so a failed write can never leave memory ahead of the log.
-    /// The caller holds the room mutex, which makes validate+append atomic per
-    /// room.
-    pub fn append(
-        &mut self,
-        actor: &str,
-        payloads: Vec<EventPayload>,
-        ts: i64,
-    ) -> Result<Vec<StoredEvent>, StoreError> {
-        if let Some(reason) = &self.broken {
-            return Err(StoreError::BrokenChain {
-                room: self.room.clone(),
-                reason: reason.clone(),
-            });
-        }
-        if payloads.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let start_seq = self.next_seq();
-        let mut prev = self.last_hash();
-        let mut appended = Vec::with_capacity(payloads.len());
-        let mut buffer = String::new();
-
-        for (offset, payload) in payloads.into_iter().enumerate() {
-            let seq = start_seq + offset as u64;
-            let hash = event_digest(&prev, seq, ts, actor, &payload);
-            let stored = StoredEvent {
-                seq,
-                ts,
-                actor: actor.to_string(),
-                prev_hash: prev.clone(),
-                hash: hash.clone(),
-                event: payload,
-            };
-            prev = hash;
-            buffer.push_str(&serde_json::to_string(&stored)?);
-            buffer.push('\n');
-            appended.push(stored);
-        }
-
-        let mut file = OpenOptions::new().append(true).create(true).open(&self.path)?;
-        file.write_all(buffer.as_bytes())?;
-        file.sync_data()?;
-
-        for stored in &appended {
-            apply(&mut self.state, &stored.to_event());
-            if self.state.seq < stored.seq {
-                self.state.seq = stored.seq;
-            }
-            self.events.push(stored.clone());
-        }
-
-        Ok(appended)
-    }
-}
-
-/// One room: the append lock plus the live broadcast fan-out.
-#[derive(Debug)]
-pub struct Room {
-    pub name: String,
-    path: PathBuf,
-    pub inner: Mutex<RoomInner>,
-    pub tx: broadcast::Sender<StoredEvent>,
-}
-
-impl Room {
-    fn load(name: String, path: PathBuf) -> (Self, RoomLoad) {
-        let (events, state, broken) = match verify_chain(&path, &name) {
-            Ok(events) => {
-                let state = replay_state(&name, &events);
-                (events, state, None)
-            }
-            Err(err) => (
-                Vec::new(),
-                State::new(name.clone()),
-                Some(err.to_string()),
-            ),
-        };
-        let load = RoomLoad {
-            events: events.len(),
-            broken: broken.clone(),
-        };
-        let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
-        let room = Room {
-            name: name.clone(),
-            path: path.clone(),
-            inner: Mutex::new(RoomInner {
-                room: name,
-                path,
-                events,
-                state,
-                broken,
-            }),
-            tx,
-        };
-        (room, load)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Fan out freshly appended events to SSE subscribers.
-    pub fn broadcast(&self, events: &[StoredEvent]) {
-        for event in events {
-            // A send with zero subscribers is fine.
-            let _ = self.tx.send(event.clone());
-        }
-    }
-}
-
-/// All rooms known to this process, keyed by room id.
-#[derive(Debug)]
 pub struct Store {
-    rooms_dir: PathBuf,
-    default_room: String,
-    rooms: RwLock<HashMap<String, Arc<Room>>>,
+    root: PathBuf,
+    tables_dir: PathBuf,
+    important_dir: PathBuf,
+    tables_file: PathBuf,
+    tokens_file: PathBuf,
+    cache: Mutex<HashMap<String, CacheEntry>>,
+    table_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    index_lock: Mutex<()>,
+    important_lock: Mutex<()>,
 }
 
 impl Store {
-    /// Open the store rooted at `root` (`$CAMELUP_DATA`), creating
-    /// `root/rooms` if needed and replaying every existing room log.
-    pub fn open(root: impl AsRef<Path>, default_room: &str) -> Result<Self, StoreError> {
-        validate_room_name(default_room)?;
-        let rooms_dir = root.as_ref().join("rooms");
-        std::fs::create_dir_all(&rooms_dir)?;
-        let store = Store {
-            rooms_dir,
-            default_room: default_room.to_string(),
-            rooms: RwLock::new(HashMap::new()),
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let tables_dir = root.join("tables");
+        let index_dir = root.join("index");
+        let important_dir = root.join("important-events");
+        let tables_file = index_dir.join("tables.json");
+        let tokens_file = index_dir.join("tokens.json");
+
+        fs::create_dir_all(&tables_dir).context("create tables dir")?;
+        fs::create_dir_all(&index_dir).context("create index dir")?;
+        fs::create_dir_all(&important_dir).context("create important-events dir")?;
+
+        if !tables_file.exists() {
+            atomic_json(&tables_file, &json!({}))?;
+        }
+        if !tokens_file.exists() {
+            atomic_json(&tokens_file, &json!({}))?;
+        }
+
+        Ok(Store {
+            root,
+            tables_dir,
+            important_dir,
+            tables_file,
+            tokens_file,
+            cache: Mutex::new(HashMap::new()),
+            table_locks: Mutex::new(HashMap::new()),
+            index_lock: Mutex::new(()),
+            important_lock: Mutex::new(()),
+        })
+    }
+
+    fn lock_for(&self, table_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.table_locks.lock().unwrap();
+        map.entry(table_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn table_dir(&self, table_id: &str) -> PathBuf {
+        self.tables_dir.join(table_id)
+    }
+
+    fn events_dir(&self, table_id: &str) -> PathBuf {
+        self.table_dir(table_id).join("events")
+    }
+
+    fn snapshots_dir(&self, table_id: &str) -> PathBuf {
+        self.table_dir(table_id).join("snapshots")
+    }
+
+    fn index_file(&self, table_id: &str) -> PathBuf {
+        self.table_dir(table_id).join("index.json")
+    }
+
+    pub fn validate_table_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 48
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    pub fn new_table_id(&self) -> String {
+        let ts = now_ms();
+        let b36 = base36_upper(ts);
+        let tail = if b36.len() > 4 {
+            &b36[b36.len() - 4..]
+        } else {
+            &b36
         };
-        store.load_existing()?;
-        Ok(store)
+        let n: u32 = rand::rng().random_range(100..999);
+        format!("G-{tail}{n}")
     }
 
-    fn load_existing(&self) -> Result<(), StoreError> {
-        let entries = std::fs::read_dir(&self.rooms_dir)?;
-        let mut rooms = self.rooms.write().expect("store lock poisoned");
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            if validate_room_name(name).is_err() {
-                tracing::warn!(path = %path.display(), "ignoring room log with invalid name");
-                continue;
-            }
-            let name = name.to_string();
-            let (room, load) = Room::load(name.clone(), path);
-            match &load.broken {
-                Some(reason) => {
-                    tracing::error!(
-                        room = %name,
-                        "FATAL: refusing to serve room, log is not a valid hash chain: {reason}"
-                    );
+    // -----------------------------------------------------------------------
+    // Global indexes
+    // -----------------------------------------------------------------------
+
+    pub fn tables(&self) -> BTreeMap<String, TableSummary> {
+        fs::read_to_string(&self.tables_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn tokens(&self) -> BTreeMap<String, TokenRecord> {
+        fs::read_to_string(&self.tokens_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn resolve_token(&self, token: &str) -> Option<(String, TokenRecord)> {
+        let norm = token.trim().to_uppercase();
+        if norm.is_empty() {
+            return None;
+        }
+        let map = self.tokens();
+        if let Some(rec) = map.get(&norm) {
+            return Some((norm, rec.clone()));
+        }
+        for table_id in self.tables().keys() {
+            if let Some(st) = self.state(table_id) {
+                if st.share_token.as_deref() == Some(norm.as_str()) {
+                    let rec = TokenRecord {
+                        table_id: table_id.clone(),
+                        label: st.label.clone(),
+                        expires_at: st.token_expires_at,
+                        revoked: st.token_revoked,
+                        updated_at: now_ms(),
+                        revoked_at: None,
+                    };
+                    self.index_token(&norm, rec.clone());
+                    return Some((norm, rec));
                 }
-                None => {
-                    tracing::info!(room = %name, events = load.events, "replayed room");
-                }
             }
-            rooms.insert(name.to_string(), Arc::new(room));
         }
-        Ok(())
+        None
     }
 
-    pub fn default_room(&self) -> &str {
-        &self.default_room
-    }
-
-    pub fn rooms_dir(&self) -> &Path {
-        &self.rooms_dir
-    }
-
-    pub fn room_path(&self, name: &str) -> PathBuf {
-        self.rooms_dir.join(format!("{name}.jsonl"))
-    }
-
-    /// Get (or lazily load) a room handle. Never creates a file on disk.
-    pub fn handle(&self, name: &str) -> Result<Arc<Room>, StoreError> {
-        validate_room_name(name)?;
-        if let Some(room) = self.rooms.read().expect("store lock poisoned").get(name) {
-            return Ok(room.clone());
+    pub fn index_token(&self, token: &str, mut entry: TokenRecord) {
+        let norm = token.trim().to_uppercase();
+        if norm.is_empty() {
+            return;
         }
+        let _g = self.index_lock.lock().unwrap();
+        let mut map = self.tokens();
+        entry.updated_at = now_ms();
+        map.insert(norm, entry);
+        let _ = atomic_json(&self.tokens_file, &map);
+    }
 
-        let mut rooms = self.rooms.write().expect("store lock poisoned");
-        if let Some(room) = rooms.get(name) {
-            return Ok(room.clone());
+    pub fn mark_table_tokens_revoked(&self, table_id: &str, keep_token: Option<&str>) {
+        let _g = self.index_lock.lock().unwrap();
+        let mut map = self.tokens();
+        let mut changed = false;
+        let now = now_ms();
+        for (tok, rec) in &mut map {
+            if rec.table_id == table_id && keep_token != Some(tok.as_str()) && !rec.revoked {
+                rec.revoked = true;
+                rec.revoked_at = Some(now);
+                changed = true;
+            }
         }
-        let (room, load) = Room::load(name.to_string(), self.room_path(name));
-        if let Some(reason) = &load.broken {
-            tracing::error!(
-                room = %name,
-                "FATAL: refusing to serve room, log is not a valid hash chain: {reason}"
+        if changed {
+            let _ = atomic_json(&self.tokens_file, &map);
+        }
+    }
+
+    fn save_table_summary(&self, table_id: &str, state: &State, seq: u64) {
+        {
+            let _g = self.index_lock.lock().unwrap();
+            let mut tables = self.tables();
+            tables.insert(
+                table_id.to_string(),
+                TableSummary {
+                    table_id: table_id.to_string(),
+                    label: state.label.clone(),
+                    share_token: state.share_token.clone(),
+                    token_expires_at: state.token_expires_at,
+                    token_revoked: state.token_revoked,
+                    phase: state.phase,
+                    round: state.round,
+                    seq,
+                    seat_count: state.seat_count,
+                    ai_count: state.ai_count,
+                    turn_timeout_sec: state.turn_timeout_sec,
+                    players: state.players.iter().map(|p| p.name.clone()).collect(),
+                    seats: state
+                        .seats
+                        .iter()
+                        .map(|s| SeatSummary {
+                            seat: s.seat,
+                            kind: s.kind,
+                            name: s.name.clone(),
+                        })
+                        .collect(),
+                    updated_at: now_ms(),
+                },
+            );
+            let _ = atomic_json(&self.tables_file, &tables);
+        }
+        if let Some(tok) = &state.share_token {
+            self.index_token(
+                tok,
+                TokenRecord {
+                    table_id: table_id.to_string(),
+                    label: state.label.clone(),
+                    expires_at: state.token_expires_at,
+                    revoked: state.token_revoked,
+                    updated_at: now_ms(),
+                    revoked_at: None,
+                },
             );
         }
-        let room = Arc::new(room);
-        rooms.insert(name.to_string(), room.clone());
-        Ok(room)
     }
 
-    /// Room handle for a command. Per `docs/API.md`, a non-default room with no
-    /// log yet is a 404; the default room is created by its first command.
-    pub fn command_handle(&self, name: &str) -> Result<Arc<Room>, StoreError> {
-        validate_room_name(name)?;
-        // A room is only addressable for commands once it has a log on disk; the
-        // default room is created on demand. (In-memory handles from reads do not
-        // count: `/api/state` on an unknown room must not conjure one.)
-        if name != self.default_room && !self.room_path(name).exists() {
-            return Err(StoreError::RoomNotFound(name.to_string()));
+    // -----------------------------------------------------------------------
+    // Table lifecycle
+    // -----------------------------------------------------------------------
+
+    pub fn create_table(
+        &self,
+        table_id: Option<String>,
+        label: String,
+        share_token: Option<String>,
+        token_expires_at: u64,
+        turn_timeout_sec: u32,
+    ) -> Result<String> {
+        let id = table_id.unwrap_or_else(|| self.new_table_id());
+        if !Self::validate_table_id(&id) {
+            bail!("invalid table id");
         }
-        self.handle(name)
+        fs::create_dir_all(self.events_dir(&id))?;
+        self.append(
+            &id,
+            GameEvent::new(
+                "TABLE_OPENED",
+                json!({
+                    "tableId": id,
+                    "label": if label.is_empty() { "Camel Up Table".to_string() } else { label },
+                    "shareToken": share_token,
+                    "tokenExpiresAt": token_expires_at,
+                    "turnTimeoutSec": turn_timeout_sec,
+                }),
+            ),
+            "system",
+        )?;
+        Ok(id)
     }
 
-    /// Read-only snapshot of a room. Unknown rooms yield an empty state rather
-    /// than an error, so a client can poll `/api/state` before the first command.
-    pub async fn snapshot(&self, name: &str) -> Result<Snapshot, StoreError> {
-        let room = self.handle(name)?;
-        let inner = room.inner.lock().await;
-        if let Some(reason) = &inner.broken {
-            return Err(StoreError::BrokenChain {
-                room: name.to_string(),
-                reason: reason.clone(),
+    pub fn remove_table(&self, table_id: &str) {
+        self.cache.lock().unwrap().remove(table_id);
+        let dir = self.table_dir(table_id);
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        {
+            let _g = self.index_lock.lock().unwrap();
+            let mut tables = self.tables();
+            tables.remove(table_id);
+            let _ = atomic_json(&self.tables_file, &tables);
+        }
+        self.mark_table_tokens_revoked(table_id, None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Important events (protected security/admin audit log)
+    // -----------------------------------------------------------------------
+
+    pub fn audit(&self, event_type: &str, data: Value) -> Result<ImportantEvent> {
+        let _g = self.important_lock.lock().unwrap();
+        fs::create_dir_all(&self.important_dir)?;
+        let files = list_seq_files(&self.important_dir, 0);
+        let mut prev_hash = GENESIS_HASH.to_string();
+        let mut seq = 1u64;
+        if let Some((last_seq, last_name)) = files.last() {
+            seq = last_seq + 1;
+            if let Ok(raw) = fs::read_to_string(self.important_dir.join(last_name)) {
+                if let Ok(prev) = serde_json::from_str::<ImportantEvent>(&raw) {
+                    if !prev.hash.is_empty() {
+                        prev_hash = prev.hash;
+                    }
+                }
+            }
+        }
+        let ts = now_ms();
+        let ty = event_type.to_uppercase();
+        let body = json!({
+            "seq": seq,
+            "ts": ts,
+            "protected": true,
+            "type": ty,
+            "data": data,
+        });
+        let mut preimage = String::with_capacity(prev_hash.len() + 256);
+        preimage.push_str(&prev_hash);
+        preimage.push_str(&canonical_json(&body));
+        let hash = sha256_hex(preimage.as_bytes());
+        let record = ImportantEvent {
+            seq,
+            ts,
+            protected: true,
+            event_type: ty.clone(),
+            data: data.clone(),
+            prev_hash,
+            hash: hash.clone(),
+        };
+        let filename = format!(
+            "{:0width$}-{}-{}.json",
+            seq,
+            safe_type(&ty),
+            &hash[..12],
+            width = SEQ_WIDTH
+        );
+        atomic_json(&self.important_dir.join(filename), &record)?;
+
+        // Mirror to audit.log
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join("audit.log"))
+        {
+            let line = json!({ "seq": seq, "ts": ts, "type": ty, "data": data });
+            let _ = writeln!(f, "{line}");
+        }
+        Ok(record)
+    }
+
+    pub fn read_important_events(&self) -> Vec<ImportantEvent> {
+        let files = list_seq_files(&self.important_dir, 0);
+        let mut out = Vec::with_capacity(files.len());
+        for (_, name) in files {
+            if let Ok(raw) = fs::read_to_string(self.important_dir.join(name)) {
+                if let Ok(rec) = serde_json::from_str::<ImportantEvent>(&raw) {
+                    out.push(rec);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn prune_redundant_important(&self) -> usize {
+        let _g = self.important_lock.lock().unwrap();
+        let files = list_seq_files(&self.important_dir, 0);
+        let pw_files: Vec<&String> = files
+            .iter()
+            .filter(|(_, name)| {
+                name.contains("-ADMIN_PASSWORD_SET-") || name.contains("-ADMIN_PASSWORD_CHANGED-")
+            })
+            .map(|(_, name)| name)
+            .collect();
+        if pw_files.len() <= 1 {
+            return 0;
+        }
+        let mut removed = 0;
+        for name in &pw_files[..pw_files.len() - 1] {
+            if fs::remove_file(self.important_dir.join(name)).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    // -----------------------------------------------------------------------
+    // Checkpoints, index, events, projection & replay
+    // -----------------------------------------------------------------------
+
+    pub fn read_index(&self, table_id: &str) -> Option<TableIndex> {
+        fs::read_to_string(self.index_file(table_id))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    fn list_checkpoints(&self, table_id: &str) -> Vec<(u64, String)> {
+        let dir = self.snapshots_dir(table_id);
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".json") {
+                if let Ok(seq) = stem.parse::<u64>() {
+                    out.push((seq, name));
+                }
+            }
+        }
+        out.sort_by_key(|(seq, _)| *seq);
+        out
+    }
+
+    fn read_checkpoint(&self, table_id: &str, name: &str) -> Option<SnapshotFile> {
+        let raw = fs::read_to_string(self.snapshots_dir(table_id).join(name)).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn read_events(&self, table_id: &str, since: u64, limit: Option<usize>) -> Vec<StoredEvent> {
+        let dir = self.events_dir(table_id);
+        let files = list_seq_files(&dir, since);
+        let slice = match limit {
+            Some(n) if files.len() > n => &files[files.len() - n..],
+            _ => &files[..],
+        };
+        let mut out = Vec::with_capacity(slice.len());
+        for (_, name) in slice {
+            if let Ok(raw) = fs::read_to_string(dir.join(name)) {
+                if let Ok(rec) = serde_json::from_str::<StoredEvent>(&raw) {
+                    out.push(rec);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn verify_chain(&self, table_id: &str) -> Result<u64> {
+        let events = self.read_events(table_id, 0, None);
+        let mut prev = GENESIS_HASH.to_string();
+        let mut count = 0u64;
+        for rec in &events {
+            if rec.seq != count + 1 {
+                bail!("gap at seq {}, expected {}", rec.seq, count + 1);
+            }
+            if !verify_stored_event(&prev, rec) {
+                bail!("hash mismatch at seq {}", rec.seq);
+            }
+            prev = rec.hash.clone();
+            count = rec.seq;
+        }
+        Ok(count)
+    }
+
+    pub fn load(&self, table_id: &str) -> Option<LoadedTable> {
+        if !Self::validate_table_id(table_id) {
+            return None;
+        }
+        let dir = self.table_dir(table_id);
+        if !dir.exists() {
+            return None;
+        }
+
+        let mut cache = self.cache.lock().unwrap();
+        let entry = cache.entry(table_id.to_string()).or_insert_with(|| {
+            let mut e = CacheEntry {
+                state: State::new(),
+                seq: 0,
+                hash: GENESIS_HASH.to_string(),
+                last_ts: 0,
+                events: Vec::new(),
+                gapped: false,
+            };
+            let state_file = dir.join("state.json");
+            let mut restored = false;
+            if let Ok(raw) = fs::read_to_string(&state_file) {
+                if let Ok(snap) = serde_json::from_str::<SnapshotFile>(&raw) {
+                    e.state = snap.state;
+                    e.seq = snap.seq;
+                    if !snap.hash.is_empty() {
+                        e.hash = snap.hash;
+                    }
+                    e.last_ts = snap.last_ts;
+                    restored = true;
+                }
+            }
+            if !restored {
+                let cks = self.list_checkpoints(table_id);
+                if let Some((ck_seq, ck_name)) = cks.last() {
+                    if let Some(snap) = self.read_checkpoint(table_id, ck_name) {
+                        e.state = snap.state;
+                        e.seq = if snap.seq > 0 { snap.seq } else { *ck_seq };
+                        if !snap.hash.is_empty() {
+                            e.hash = snap.hash;
+                        }
+                        e.last_ts = snap.last_ts;
+                    }
+                }
+            }
+            e.events = self.read_events(table_id, e.seq.saturating_sub(25), None);
+            e
+        });
+
+        // Apply any newer event files on disk
+        let ev_dir = self.events_dir(table_id);
+        let tail = list_seq_files(&ev_dir, entry.seq);
+        let mut expected = entry.seq + 1;
+        for (_, name) in tail {
+            let Ok(raw) = fs::read_to_string(ev_dir.join(&name)) else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_str::<StoredEvent>(&raw) else {
+                continue;
+            };
+            if rec.seq <= entry.seq {
+                continue;
+            }
+            if rec.seq != expected {
+                entry.gapped = true;
+                let cks = self.list_checkpoints(table_id);
+                if let Some((ck_seq, ck_name)) = cks.last() {
+                    if *ck_seq > entry.seq {
+                        if let Some(snap) = self.read_checkpoint(table_id, ck_name) {
+                            entry.state = snap.state;
+                            entry.seq = if snap.seq > 0 { snap.seq } else { *ck_seq };
+                            if !snap.hash.is_empty() {
+                                entry.hash = snap.hash;
+                            }
+                            entry.last_ts = snap.last_ts;
+                            expected = entry.seq + 1;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+            entry.state = apply(&entry.state, &rec.event);
+            entry.seq = rec.seq;
+            entry.hash = rec.hash.clone();
+            entry.last_ts = rec.ts;
+            entry.events.push(rec);
+            if entry.events.len() > 40 {
+                let drop_n = entry.events.len() - 40;
+                entry.events.drain(..drop_n);
+            }
+            expected = entry.seq + 1;
+        }
+
+        let recent_start = entry.events.len().saturating_sub(30);
+        Some(LoadedTable {
+            state: entry.state.clone(),
+            seq: entry.seq,
+            hash: entry.hash.clone(),
+            last_ts: entry.last_ts,
+            recent_events: entry.events[recent_start..].to_vec(),
+            gapped: entry.gapped,
+        })
+    }
+
+    pub fn state(&self, table_id: &str) -> Option<State> {
+        self.load(table_id).map(|t| t.state)
+    }
+
+    pub fn replay_to(&self, table_id: &str, upto_seq: Option<u64>) -> Option<ReplayResult> {
+        if !Self::validate_table_id(table_id) {
+            return None;
+        }
+        let dir = self.table_dir(table_id);
+        if !dir.exists() {
+            return None;
+        }
+        let ev_dir = self.events_dir(table_id);
+        let all_files = list_seq_files(&ev_dir, 0);
+        let checkpoints = self.list_checkpoints(table_id);
+        let loaded = self.load(table_id);
+        let last_seq = loaded
+            .as_ref()
+            .map(|l| l.seq)
+            .unwrap_or(0)
+            .max(all_files.last().map(|(s, _)| *s).unwrap_or(0));
+        let first_file_seq = all_files
+            .first()
+            .map(|(s, _)| *s)
+            .or_else(|| checkpoints.first().map(|(s, _)| *s))
+            .unwrap_or(0);
+        let target = match upto_seq {
+            None => last_seq,
+            Some(v) => v.min(last_seq),
+        };
+
+        let mut state = State::new();
+        let mut cur_seq = 0u64;
+        let mut shown: Option<StoredEvent> = None;
+
+        let best_ck = checkpoints.iter().rev().find(|(s, _)| *s <= target);
+        if let Some((ck_seq, ck_name)) = best_ck {
+            if let Some(snap) = self.read_checkpoint(table_id, ck_name) {
+                state = snap.state;
+                cur_seq = if snap.seq > 0 { snap.seq } else { *ck_seq };
+            }
+        }
+
+        let pruned_before = if first_file_seq > 1 && best_ck.is_none() {
+            first_file_seq
+        } else {
+            0
+        };
+
+        for (seq, name) in &all_files {
+            if *seq <= cur_seq {
+                if *seq == target {
+                    if let Ok(raw) = fs::read_to_string(ev_dir.join(name)) {
+                        shown = serde_json::from_str(&raw).ok();
+                    }
+                }
+                continue;
+            }
+            if *seq > target {
+                break;
+            }
+            let Ok(raw) = fs::read_to_string(ev_dir.join(name)) else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_str::<StoredEvent>(&raw) else {
+                continue;
+            };
+            state = apply(&state, &rec.event);
+            cur_seq = rec.seq;
+            shown = Some(rec);
+        }
+
+        Some(ReplayResult {
+            table_id: table_id.to_string(),
+            seq: cur_seq,
+            requested_seq: target,
+            first_seq: first_file_seq,
+            last_seq,
+            pruned_before,
+            checkpoints: checkpoints.into_iter().map(|(s, _)| s).collect(),
+            state,
+            event: shown.map(|rec| ReplayEventSummary {
+                seq: rec.seq,
+                event_type: rec.event.event_type,
+                payload: rec.event.payload,
+                ts: rec.ts,
+                actor: rec.actor,
+            }),
+        })
+    }
+
+    pub fn append(&self, table_id: &str, event: GameEvent, actor: &str) -> Result<StoredEvent> {
+        if !Self::validate_table_id(table_id) {
+            bail!("invalid table id {table_id}");
+        }
+        let dir = self.table_dir(table_id);
+        if !dir.exists() {
+            bail!("unknown table {table_id}");
+        }
+        let events_dir = self.events_dir(table_id);
+        fs::create_dir_all(&events_dir)?;
+
+        let lock = self.lock_for(table_id);
+        let _guard = lock.lock().unwrap();
+
+        let loaded = self
+            .load(table_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown table {table_id}"))?;
+        let seq = loaded.seq + 1;
+        let ts = now_ms();
+        let prev_hash = loaded.hash;
+        let hash = compute_event_hash(&prev_hash, seq, ts, actor, &event);
+        let record = StoredEvent {
+            seq,
+            ts,
+            actor: actor.to_string(),
+            event: event.clone(),
+            prev_hash,
+            hash: hash.clone(),
+        };
+
+        // 1. Atomic event file write + directory fsync
+        let name = format!(
+            "{:0width$}-{}-{}.json",
+            seq,
+            safe_type(&event.event_type),
+            &hash[..12],
+            width = SEQ_WIDTH
+        );
+        atomic_json(&events_dir.join(name), &record)?;
+        if let Ok(dir_file) = File::open(&events_dir) {
+            let _ = dir_file.sync_all();
+        }
+
+        // 2. Project next state
+        let next_state = apply(&loaded.state, &event);
+
+        // 3. Periodic or boundary checkpoint
+        let is_checkpoint = seq % CHECKPOINT_EVERY == 0
+            || event.event_type == "GAME_STARTED"
+            || event.event_type == "RACE_SCORED";
+        if is_checkpoint {
+            let snaps = self.snapshots_dir(table_id);
+            fs::create_dir_all(&snaps)?;
+            let snap = SnapshotFile {
+                table_id: Some(table_id.to_string()),
+                seq,
+                hash: hash.clone(),
+                last_ts: ts,
+                updated_at: ts,
+                state: next_state.clone(),
+            };
+            atomic_json(&snaps.join(format!("{seq:0SEQ_WIDTH$}.json")), &snap)?;
+        }
+
+        // 4. Update index.json, state.json, and global tables/tokens indexes
+        let mut idx = self.read_index(table_id).unwrap_or_default();
+        idx.table_id = table_id.to_string();
+        if idx.first_seq == 0 {
+            idx.first_seq = 1;
+        }
+        idx.last_seq = seq;
+        if is_checkpoint && !idx.checkpoints.contains(&seq) {
+            idx.checkpoints.push(seq);
+            idx.checkpoints.sort();
+        }
+        if event.event_type == "GAME_STARTED" {
+            idx.rounds.push(RoundRef {
+                round: next_state.round,
+                seq,
             });
         }
-        Ok(Snapshot {
-            room: name.to_string(),
-            events: inner.events.clone(),
-            state: inner.state.clone(),
-        })
-    }
+        idx.updated_at = ts;
+        let _ = atomic_json(&self.index_file(table_id), &idx);
 
-    /// Re-fold a room log straight from disk, verifying the chain again.
-    pub fn replay_from_disk(&self, name: &str) -> Result<Snapshot, StoreError> {
-        validate_room_name(name)?;
-        let events = verify_chain(&self.room_path(name), name)?;
-        let state = replay_state(name, &events);
-        Ok(Snapshot {
-            room: name.to_string(),
-            events,
-            state,
-        })
+        let latest_snap = SnapshotFile {
+            table_id: Some(table_id.to_string()),
+            seq,
+            hash: hash.clone(),
+            last_ts: ts,
+            updated_at: ts,
+            state: next_state.clone(),
+        };
+        atomic_json(&dir.join("state.json"), &latest_snap)?;
+        self.save_table_summary(table_id, &next_state, seq);
+
+        // 5. ONLY AFTER disk writes succeed, update write-through cache
+        {
+            let mut cache = self.cache.lock().unwrap();
+            let entry = cache.entry(table_id.to_string()).or_insert_with(|| CacheEntry {
+                state: next_state.clone(),
+                seq: 0,
+                hash: GENESIS_HASH.to_string(),
+                last_ts: 0,
+                events: Vec::new(),
+                gapped: false,
+            });
+            entry.state = next_state;
+            entry.seq = seq;
+            entry.hash = hash;
+            entry.last_ts = ts;
+            entry.events.push(record.clone());
+            if entry.events.len() > 40 {
+                let drop_n = entry.events.len() - 40;
+                entry.events.drain(..drop_n);
+            }
+        }
+
+        Ok(record)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use camelup_core::EventPayload;
+fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let n: u64 = rand::rng().random();
+    let tmp = path.with_extension(format!("tmp-{}-{n:016x}", std::process::id()));
+    let bytes = serde_json::to_vec(value)?;
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
 
-    fn joined(player: &str, name: &str) -> EventPayload {
-        EventPayload::PlayerJoined {
-            player_id: player.to_string(),
-            name: name.to_string(),
+fn seq_of_file(name: &str) -> Option<u64> {
+    let (prefix, _) = name.split_once('-')?;
+    prefix.parse::<u64>().ok()
+}
+
+fn list_seq_files(dir: &Path, since: u64) -> Vec<(u64, String)> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(seq) = seq_of_file(&name) {
+            if seq > since {
+                out.push((seq, name));
+            }
         }
     }
+    out.sort_by_key(|(seq, _)| *seq);
+    out
+}
 
-    fn store() -> (tempfile::TempDir, Store) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path(), "camelup").expect("store");
-        (dir, store)
+fn safe_type(ty: &str) -> String {
+    let clean: String = ty
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        "EVENT".to_string()
+    } else {
+        clean
     }
+}
 
-    fn append(store: &Store, payloads: Vec<EventPayload>) -> Vec<StoredEvent> {
-        let room = store.handle("camelup").expect("room");
-        let mut inner = room.inner.blocking_lock();
-        inner.append("p1", payloads, 1_700_000_000_000).expect("append")
+fn base36_upper(mut n: u64) -> String {
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if n == 0 {
+        return "0".to_string();
     }
-
-    #[test]
-    fn room_names_reject_traversal() {
-        assert!(validate_room_name("camelup").is_ok());
-        assert!(validate_room_name("room_2-a").is_ok());
-        for bad in ["", ".", "..", "../etc/passwd", "a/b", "a b", "a.b", &"x".repeat(65)] {
-            assert!(validate_room_name(bad).is_err(), "accepted {bad:?}");
-        }
+    let mut chars = Vec::new();
+    while n > 0 {
+        chars.push(DIGITS[(n % 36) as usize] as char);
+        n /= 36;
     }
-
-    #[test]
-    fn appended_lines_form_a_valid_chain() {
-        let (dir, store) = store();
-        append(&store, vec![joined("p1", "Ada")]);
-        append(&store, vec![joined("p2", "Bob")]);
-
-        let path = store.room_path("camelup");
-        let events = verify_chain(&path, "camelup").expect("valid chain");
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].seq, 1);
-        assert_eq!(events[0].prev_hash, GENESIS_PREV_HASH);
-        assert_eq!(events[1].prev_hash, events[0].hash);
-        assert_eq!(events[1].seq, 2);
-
-        let raw = std::fs::read_to_string(&path).expect("read log");
-        assert_eq!(raw.lines().count(), 2, "one event per line");
-        assert!(raw.ends_with('\n'));
-
-        // Re-opening from the same dir replays the same chain.
-        let reopened = Store::open(dir.path(), "camelup").expect("reopen");
-        let snapshot = reopened.replay_from_disk("camelup").expect("replay");
-        assert_eq!(snapshot.events, events);
-        assert_eq!(snapshot.state.seq, 2);
-    }
-
-    #[test]
-    fn tampering_with_a_line_is_detected() {
-        let (dir, store) = store();
-        append(&store, vec![joined("p1", "Ada")]);
-        append(&store, vec![joined("p2", "Bob")]);
-
-        let path = store.room_path("camelup");
-        let raw = std::fs::read_to_string(&path).expect("read");
-        let tampered = raw.replacen("\"Ada\"", "\"Eve\"", 1);
-        assert_ne!(raw, tampered);
-        std::fs::write(&path, tampered).expect("write tampered");
-
-        let err = verify_chain(&path, "camelup").expect_err("tamper must be detected");
-        assert!(matches!(err, StoreError::BrokenChain { .. }), "{err:?}");
-
-        // And the store refuses to serve it after a restart.
-        let reopened = Store::open(dir.path(), "camelup").expect("reopen");
-        let room = reopened.handle("camelup").expect("handle");
-        let inner = room.inner.blocking_lock();
-        assert!(inner.broken.is_some());
-        drop(inner);
-        assert!(reopened.replay_from_disk("camelup").is_err());
-    }
-
-    #[test]
-    fn deleted_line_breaks_the_chain() {
-        let (dir, store) = store();
-        append(&store, vec![joined("p1", "Ada"), joined("p2", "Bob")]);
-        let path = store.room_path("camelup");
-        let raw = std::fs::read_to_string(&path).expect("read");
-        let mut lines: Vec<&str> = raw.lines().collect();
-        lines.remove(0);
-        std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("truncate");
-
-        let reopened = Store::open(dir.path(), "camelup").expect("reopen");
-        assert!(reopened.replay_from_disk("camelup").is_err());
-    }
-
-    #[test]
-    fn unknown_room_is_empty_for_reads_but_404_for_commands() {
-        let (_dir, store) = store();
-        let snapshot = futures::executor::block_on(store.snapshot("elsewhere")).expect("snapshot");
-        assert_eq!(snapshot.events.len(), 0);
-        assert_eq!(snapshot.state.seq, 0);
-        assert!(!store.room_path("elsewhere").exists());
-
-        let err = store.command_handle("elsewhere").expect_err("404 for commands");
-        assert!(matches!(err, StoreError::RoomNotFound(_)), "{err:?}");
-        // The default room is created on demand.
-        assert!(store.command_handle("camelup").is_ok());
-    }
-
-    #[test]
-    fn digest_is_stable_and_sensitive() {
-        let ev = joined("p1", "Ada");
-        let a = event_digest(GENESIS_PREV_HASH, 1, 5, "p1", &ev);
-        let b = event_digest(GENESIS_PREV_HASH, 1, 5, "p1", &ev);
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 64);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-        assert_ne!(a, event_digest(GENESIS_PREV_HASH, 2, 5, "p1", &ev));
-        assert_ne!(a, event_digest(GENESIS_PREV_HASH, 1, 6, "p1", &ev));
-    }
+    chars.into_iter().rev().collect()
 }

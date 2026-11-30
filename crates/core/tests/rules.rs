@@ -1,805 +1,357 @@
-//! Behavioural tests for the Camel Up rules engine. Every test drives the public
-//! `validate` + `apply` pair, exactly like the server does.
-
-mod common;
-
 use camelup_core::{
-    Camel, CamelColor, Command, CrazyColor, Die, Event, EventPayload, Held, HeldTicket, OverallBet,
-    OverallKind, Phase, SpectatorTile,
+    action_to_event, ai_action, apply, compute_event_hash, current_player, get_standings,
+    grey_die_target, leg_scoring, overall_scoring, project, random_action, roll_initial_placements,
+    valid_desert_spaces, validate_action, verify_stored_event, Action, BetType, CamelColor,
+    CamelId, DesertTileType, GameEvent, Phase, SeededRng, State, StoredEvent, GENESIS_HASH,
 };
-use common::{all_dice, racing_state};
+use serde_json::json;
 
-fn drive(state: &mut camelup_core::State, cmd: Command) -> Vec<EventPayload> {
-    let payloads = camelup_core::validate(state, &cmd).expect("command must be legal");
-    let mut seq = state.seq;
-    for payload in &payloads {
-        seq += 1;
-        camelup_core::apply(
-            state,
-            &Event {
-                seq,
-                ts: seq as i64,
-                actor: state
-                    .current()
-                    .map(|p| p.id.clone())
-                    .unwrap_or_else(|| "driver".into()),
-                payload: payload.clone(),
-            },
-        );
+fn setup_two_player_game(rng: &mut SeededRng) -> (State, Vec<GameEvent>) {
+    let mut events = vec![
+        GameEvent::new(
+            "TABLE_OPENED",
+            json!({
+                "tableId": "T-1",
+                "label": "Test Table",
+                "shareToken": "CML-TEST-1234",
+                "tokenExpiresAt": 0,
+                "turnTimeoutSec": 60
+            }),
+        ),
+        GameEvent::new(
+            "PLAYER_JOINED",
+            json!({ "seat": 0, "sid": "s1", "pid": "p1", "name": "Alice" }),
+        ),
+        GameEvent::new(
+            "SEAT_ADDED",
+            json!({ "seat": 1, "kind": "ai", "name": "Cleopatra AI" }),
+        ),
+        GameEvent::new(
+            "GAME_STARTED",
+            json!({
+                "players": [
+                    { "pid": "p1", "sid": "s1", "name": "Alice", "seat": 0, "isAI": false },
+                    { "pid": "p2", "sid": "bot-1", "name": "Cleopatra AI", "seat": 1, "isAI": true }
+                ],
+                "initialStacks": vec![Vec::<CamelId>::new(); 16],
+                "firstPlayerIdx": 0
+            }),
+        ),
+    ];
+    for placement in roll_initial_placements(rng) {
+        events.push(GameEvent::new(
+            "CAMEL_PLACED",
+            serde_json::to_value(placement).unwrap(),
+        ));
     }
-    payloads
-}
-
-fn racing(color: CamelColor) -> Camel {
-    Camel::racing(color)
-}
-
-fn crazy(color: CrazyColor) -> Camel {
-    Camel::crazy(color)
+    let state = project(&events);
+    (state, events)
 }
 
 #[test]
-fn setup_places_racing_camels_by_die_and_stacks_them() {
-    let mut game = common::Game::with_players("setup", 2);
-    game.send(Command::Start {
-        racing_dice: common::racing_dice(2, 2, 1, 3, 3),
-        crazy_dice: vec![(CrazyColor::Black, 1), (CrazyColor::White, 1)],
-    })
-    .expect("start accepted");
-
-    let state = &game.state;
-    assert_eq!(state.phase, Phase::Racing);
-    assert_eq!(state.leg, 1);
-    assert_eq!(
-        state.spaces[1],
-        vec![racing(CamelColor::Purple)],
-        "only purple rolled a 1"
-    );
-    assert_eq!(
-        state.spaces[2],
-        vec![racing(CamelColor::Blue), racing(CamelColor::Green)],
-        "blue and green share space 2, stacked"
-    );
-    assert_eq!(
-        state.spaces[3],
-        vec![racing(CamelColor::Red), racing(CamelColor::Yellow)],
-        "red and yellow share space 3"
-    );
-    // Both grey rolls were 1 -> space 16, white on top of black.
-    assert_eq!(
-        state.spaces[16],
-        vec![crazy(CrazyColor::Black), crazy(CrazyColor::White)]
-    );
-    // Everyone starts with 3 EP and one finish card per camel colour.
-    for player in &state.players {
-        assert_eq!(player.coins, 3);
-        assert_eq!(state.hands[&player.id].len(), 5);
-    }
-    assert_eq!(state.dice_in_pyramid.len(), 6);
+fn initial_camel_placements_and_standings() {
+    let mut rng = SeededRng::new(42);
+    let (state, events) = setup_two_player_game(&mut rng);
+    assert_eq!(state.phase, Phase::Playing);
+    assert_eq!(state.players.len(), 2);
+    assert_eq!(state.players[0].coins, 3);
     assert_eq!(state.pyramid_tickets_left, 5);
+    assert_eq!(state.pyramid_dice.len(), 6);
+
+    // Every camel placed once
+    let total_camels: usize = state.stacks.iter().map(|s| s.len()).sum();
+    assert_eq!(total_camels, 7);
+    assert_eq!(state.standings().len(), 5);
+
+    // Deterministic replay
+    assert_eq!(project(&events), state);
 }
 
 #[test]
-fn moving_a_camel_carries_the_camels_on_top_only() {
-    let mut state = racing_state(2);
-    state.spaces[5] = vec![
-        racing(CamelColor::Green),
-        racing(CamelColor::Blue),
-        racing(CamelColor::Red),
-    ];
-
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 2,
-        },
+fn boo_tile_pushes_underneath_and_pays_owner() {
+    let mut rng = SeededRng::new(7);
+    let (mut state, _) = setup_two_player_game(&mut rng);
+    state.stacks = vec![Vec::new(); 16];
+    state.stacks[2] = vec![CamelId::Blue];
+    state.stacks[3] = vec![CamelId::Green];
+    // Place Mirage (Boo) on space 4 (index 4, which is S5)
+    state = apply(
+        &state,
+        &GameEvent::new(
+            "DESERT_TILE_PLACED",
+            json!({ "playerId": "p1", "spaceIdx": 4, "tileType": "mirage" }),
+        ),
     );
-
-    assert_eq!(state.spaces[5], vec![racing(CamelColor::Green)], "green stays put");
-    assert_eq!(
-        state.spaces[7],
-        vec![racing(CamelColor::Blue), racing(CamelColor::Red)],
-        "blue carries red above it to space 7"
+    assert_eq!(state.players[0].coins, 3);
+    // Blue rolls 2 from index 2 -> lands on index 4 (mirage) -> pushed back to index 3 UNDER Green
+    state = apply(
+        &state,
+        &GameEvent::new(
+            "PYRAMID_SHAKEN",
+            json!({
+                "playerId": "p2",
+                "dieType": "blue",
+                "camelId": "blue",
+                "rolledCrazy": null,
+                "steps": 2,
+                "isCrazy": false,
+                "dieColorHex": CamelId::Blue.hex()
+            }),
+        ),
     );
+    assert_eq!(state.stacks[3], vec![CamelId::Blue, CamelId::Green]);
+    assert_eq!(state.players[0].coins, 4); // +1 coin to tile owner
+    let lm = state.last_move.as_ref().unwrap();
+    assert!(lm.land_under);
+    assert_eq!(lm.path, vec![2, 3, 4, 3]);
 }
 
 #[test]
-fn landing_on_an_occupied_space_jumps_on_top() {
-    let mut state = racing_state(2);
-    state.spaces[5] = vec![racing(CamelColor::Blue)];
-    state.spaces[7] = vec![racing(CamelColor::Green)];
-
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 2,
-        },
+fn cheer_tile_surges_forward_on_top() {
+    let mut rng = SeededRng::new(8);
+    let (mut state, _) = setup_two_player_game(&mut rng);
+    state.stacks = vec![Vec::new(); 16];
+    state.stacks[2] = vec![CamelId::Blue];
+    state.stacks[5] = vec![CamelId::Red];
+    state = apply(
+        &state,
+        &GameEvent::new(
+            "DESERT_TILE_PLACED",
+            json!({ "playerId": "p1", "spaceIdx": 4, "tileType": "oasis" }),
+        ),
     );
-
-    assert_eq!(
-        state.spaces[7],
-        vec![racing(CamelColor::Green), racing(CamelColor::Blue)]
+    state = apply(
+        &state,
+        &GameEvent::new(
+            "PYRAMID_SHAKEN",
+            json!({
+                "playerId": "p2",
+                "dieType": "blue",
+                "camelId": "blue",
+                "rolledCrazy": null,
+                "steps": 2,
+                "isCrazy": false,
+                "dieColorHex": CamelId::Blue.hex()
+            }),
+        ),
     );
+    assert_eq!(state.stacks[5], vec![CamelId::Red, CamelId::Blue]);
+    assert_eq!(state.players[0].coins, 4);
 }
 
 #[test]
-fn booing_tile_pays_owner_and_pushes_the_unit_underneath() {
-    let mut state = racing_state(2);
-    state.spaces[5] = vec![racing(CamelColor::Blue)];
-    state.spaces[6] = vec![racing(CamelColor::Red)];
-    state.spectators.push(SpectatorTile {
-        owner: "p0".to_string(),
-        space: 7,
-        boo: true,
-    });
+fn grey_die_exceptions() {
+    // 1. Only black carries a racing camel -> moves black even if rolled white
+    let mut stacks = vec![Vec::new(); 16];
+    stacks[10] = vec![CamelId::Black, CamelId::Red];
+    stacks[12] = vec![CamelId::White];
+    assert_eq!(grey_die_target(&stacks, CamelId::White), CamelId::Black);
 
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 2,
-        },
-    );
+    // 2. Both crazy camels stacked on same space -> top moves
+    let mut stacks2 = vec![Vec::new(); 16];
+    stacks2[10] = vec![CamelId::Black, CamelId::White];
+    assert_eq!(grey_die_target(&stacks2, CamelId::Black), CamelId::White);
 
-    assert_eq!(state.coins_of("p0"), 4, "tile owner collects 1 EP");
-    assert_eq!(
-        state.spaces[6],
-        vec![racing(CamelColor::Blue), racing(CamelColor::Red)],
-        "boo moves the unit backwards, underneath the unit already there"
-    );
-    assert_eq!(state.spaces[7], Vec::<Camel>::new());
+    // 3. Neither carries, separate spaces -> rolled color moves
+    let mut stacks3 = vec![Vec::new(); 16];
+    stacks3[10] = vec![CamelId::Black];
+    stacks3[12] = vec![CamelId::White];
+    assert_eq!(grey_die_target(&stacks3, CamelId::Black), CamelId::Black);
+    assert_eq!(grey_die_target(&stacks3, CamelId::White), CamelId::White);
 }
 
 #[test]
-fn cheering_tile_pays_owner_and_pushes_forward_on_top() {
-    let mut state = racing_state(2);
-    state.spaces[5] = vec![racing(CamelColor::Blue)];
-    state.spaces[8] = vec![racing(CamelColor::Green)];
-    state.spectators.push(SpectatorTile {
-        owner: "p1".to_string(),
-        space: 7,
-        boo: false,
-    });
+fn crazy_camel_off_start_ends_race_and_ranks_dragged_camels_last() {
+    let mut rng = SeededRng::new(9);
+    let (mut state, _) = setup_two_player_game(&mut rng);
+    state.stacks = vec![Vec::new(); 16];
+    state.stacks[0] = vec![CamelId::Black, CamelId::Blue];
+    state.stacks[5] = vec![CamelId::Green];
+    state.stacks[3] = vec![CamelId::Yellow];
+    state.stacks[2] = vec![CamelId::Purple];
+    state.stacks[1] = vec![CamelId::Red];
 
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 2,
-        },
+    state = apply(
+        &state,
+        &GameEvent::new(
+            "PYRAMID_SHAKEN",
+            json!({
+                "playerId": "p1",
+                "dieType": "crazy",
+                "camelId": "black",
+                "rolledCrazy": "black",
+                "steps": 2,
+                "isCrazy": true,
+                "dieColorHex": CamelId::Black.hex()
+            }),
+        ),
     );
-
-    assert_eq!(state.coins_of("p1"), 4);
-    assert_eq!(
-        state.spaces[8],
-        vec![racing(CamelColor::Green), racing(CamelColor::Blue)]
-    );
+    assert!(state.race_finished);
+    assert_eq!(state.winner_camel_id, Some(CamelColor::Green));
+    let standings = get_standings(&state.stacks, &state.finish_runoff, &state.crazy_runoff);
+    assert_eq!(standings[0].id, CamelColor::Green);
+    assert_eq!(standings.last().unwrap().id, CamelColor::Blue);
 }
 
 #[test]
-fn grey_die_moves_the_crazy_camel_carrying_racing_camels() {
-    let mut state = racing_state(2);
-    // Purple rides on black's back; white carries nobody.
-    state.spaces[10] = vec![crazy(CrazyColor::Black), racing(CamelColor::Purple)];
+fn desert_tile_flip_allowed_but_same_side_rejected() {
+    let mut rng = SeededRng::new(11);
+    let (mut state, _) = setup_two_player_game(&mut rng);
+    state.stacks = vec![Vec::new(); 16];
+    state.stacks[0] = vec![CamelId::Blue];
 
-    // The roll shows white, but only black carries a racing camel.
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::grey(CrazyColor::White),
-            value: 2,
-        },
-    );
-
-    assert_eq!(state.spaces[10], Vec::<Camel>::new());
-    assert_eq!(
-        state.spaces[8],
-        vec![crazy(CrazyColor::Black), racing(CamelColor::Purple)],
-        "black moves counterclockwise and carries purple"
-    );
-}
-
-#[test]
-fn leg_ends_after_the_fifth_die_and_scores_the_tickets() {
-    let mut state = racing_state(2);
-    state.spaces[10] = vec![racing(CamelColor::Blue)];
-    state.spaces[8] = vec![racing(CamelColor::Green)];
-    state.spaces[6] = vec![racing(CamelColor::Red)];
-    state.spaces[4] = vec![racing(CamelColor::Purple)];
-    state.spaces[2] = vec![racing(CamelColor::Yellow)];
-    // Four dice already out; the fifth ends the leg.
-    state.revealed = vec![
-        camelup_core::RevealedDie {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 1,
-        };
-        4
-    ];
-    state.dice_in_pyramid = vec![Die::grey(CrazyColor::White)];
-    state.held = vec![
-        Held {
-            player_id: "p0".into(),
-            ticket: HeldTicket::LegTicket {
-                color: CamelColor::Blue,
-                value: 5,
-            },
-        },
-        Held {
-            player_id: "p0".into(),
-            ticket: HeldTicket::PyramidTicket,
-        },
-        Held {
-            player_id: "p1".into(),
-            ticket: HeldTicket::LegTicket {
-                color: CamelColor::Green,
-                value: 3,
-            },
-        },
-        Held {
-            player_id: "p1".into(),
-            ticket: HeldTicket::LegTicket {
-                color: CamelColor::Red,
-                value: 2,
-            },
-        },
-    ];
-
-    let events = drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::grey(CrazyColor::White),
-            value: 1,
-        },
-    );
-
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, EventPayload::LegScored { .. })),
-        "the fifth reveal must score the leg"
-    );
-    // Blue leads (+5), second place pays +1, everybody else -1, pyramid +1 each.
-    // p0 held one pyramid ticket and took another with this action (+2).
-    assert_eq!(state.coins_of("p0"), 3 + 5 + 2);
-    assert_eq!(state.coins_of("p1"), 3 + 1 - 1);
-    assert_eq!(state.leg, 2, "a new leg starts after scoring");
-    assert_eq!(state.held.len(), 0, "tickets return to the board");
-    assert_eq!(state.dice_in_pyramid.len(), 6, "all dice go back in the pyramid");
-    assert_eq!(state.pyramid_tickets_left, 5);
-    assert_eq!(state.spectators.len(), 0);
-    assert_eq!(state.leg_results.len(), 1);
-}
-
-#[test]
-fn the_fourth_reveal_does_not_end_the_leg() {
-    let mut state = racing_state(2);
-    state.spaces[4] = vec![racing(CamelColor::Blue)];
-    state.spaces[6] = vec![racing(CamelColor::Green)];
-    state.revealed = vec![
-        camelup_core::RevealedDie {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 1,
-        };
-        3
-    ];
-    // Two dice are still inside the pyramid, so the next reveal is only the 4th.
-    state.dice_in_pyramid = vec![
-        Die::Racing {
-            color: CamelColor::Red,
-        },
-        Die::grey(CrazyColor::White),
-    ];
-
-    let events = drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::Racing {
-                color: CamelColor::Red,
-            },
-            value: 1,
-        },
-    );
-
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, EventPayload::LegScored { .. })),
-        "four revealed dice are not enough to score the leg"
-    );
-    assert_eq!(state.leg, 1);
-    assert_eq!(state.revealed.len(), 4);
-    assert_eq!(state.dice_in_pyramid.len(), 1);
-    assert_eq!(state.pyramid_tickets_left, 4);
-
-    // The fifth reveal ends the leg.
-    let events = drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::grey(CrazyColor::White),
-            value: 1,
-        },
-    );
-    assert!(events
-        .iter()
-        .any(|event| matches!(event, EventPayload::LegScored { .. })));
-    assert_eq!(state.leg, 2);
-    assert_eq!(state.revealed.len(), 0, "the revealed dice go back");
-    assert_eq!(state.dice_in_pyramid.len(), 6);
-}
-
-#[test]
-fn losing_bets_never_push_a_player_below_zero() {
-    let mut state = racing_state(1);
-    state.spaces[10] = vec![racing(CamelColor::Blue)];
-    for (space, color) in [(8, CamelColor::Green), (6, CamelColor::Red)] {
-        state.spaces[space] = vec![racing(color)];
-    }
-    state.players[0].coins = 0;
-    state.held = vec![Held {
-        player_id: "p0".into(),
-        ticket: HeldTicket::LegTicket {
-            color: CamelColor::Yellow,
-            value: 5,
-        },
-    }];
-    state.revealed = vec![
-        camelup_core::RevealedDie {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 1,
-        };
-        4
-    ];
-    state.dice_in_pyramid = vec![Die::grey(CrazyColor::White)];
-
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::grey(CrazyColor::White),
-            value: 1,
-        },
-    );
-
-    assert_eq!(state.coins_of("p0"), 0, "coins are clamped at zero");
-    assert_eq!(state.leg_results[0].deltas["p0"], 0, "effective delta is reported");
-}
-
-#[test]
-fn race_ends_when_a_racing_camel_crosses_the_finish_line() {
-    let mut state = racing_state(2);
-    state.spaces[15] = vec![racing(CamelColor::Blue)];
-
-    let events = drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 2,
-        },
-    );
-
-    assert_eq!(state.phase, Phase::Finished);
-    assert_eq!(state.winner, Some(CamelColor::Blue));
-    assert!(state
-        .finished
-        .contains(&racing(CamelColor::Blue)));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, EventPayload::RaceFinished { .. })));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, EventPayload::FinalScored { .. })));
-}
-
-#[test]
-fn crazy_camel_dragged_across_the_start_finishes_the_race_with_riders_last() {
-    let mut state = racing_state(2);
-    state.spaces[10] = vec![racing(CamelColor::Blue)];
-    state.spaces[8] = vec![racing(CamelColor::Red)];
-    state.spaces[6] = vec![racing(CamelColor::Purple)];
-    state.spaces[4] = vec![racing(CamelColor::Yellow)];
-    // Green rides black, two spaces from the start line.
-    state.spaces[2] = vec![crazy(CrazyColor::Black), racing(CamelColor::Green)];
-
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::grey(CrazyColor::Black),
-            value: 3,
-        },
-    );
-
-    assert_eq!(state.phase, Phase::Finished);
-    assert_eq!(state.winner, Some(CamelColor::Blue));
-    assert_eq!(
-        state.loser,
-        Some(CamelColor::Green),
-        "a racing camel dragged backwards across the finish line ranks last"
-    );
-    assert!(state.behind_start.contains(&racing(CamelColor::Green)));
-}
-
-#[test]
-fn overall_piles_pay_by_placement_order_and_charge_wrong_cards() {
-    let mut state = racing_state(3);
-    state.spaces[15] = vec![racing(CamelColor::Blue)];
-    state.spaces[14] = vec![racing(CamelColor::Red)];
-    state.spaces[13] = vec![racing(CamelColor::Green)];
-    state.spaces[12] = vec![racing(CamelColor::Purple)];
-    state.spaces[1] = vec![racing(CamelColor::Yellow)];
-    state.winner_bets = vec![
-        OverallBet {
-            player_id: "p0".into(),
-            color: CamelColor::Blue,
-        },
-        OverallBet {
-            player_id: "p1".into(),
-            color: CamelColor::Red,
-        },
-        OverallBet {
-            player_id: "p2".into(),
-            color: CamelColor::Blue,
-        },
-    ];
-    state.loser_bets = vec![
-        OverallBet {
-            player_id: "p1".into(),
-            color: CamelColor::Yellow,
-        },
-        OverallBet {
-            player_id: "p0".into(),
-            color: CamelColor::Yellow,
-        },
-    ];
-
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 2,
-        },
-    );
-
-    // Winner pile: p0 Blue first (+8), p1 Red wrong (-1), p2 Blue second (+5).
-    // Loser pile:  p1 Yellow first (+8), p0 Yellow second (+5).
-    // p0 also took a pyramid ticket with the finishing action (+1 at leg scoring).
-    assert_eq!(state.coins_of("p0"), 3 + 8 + 5 + 1);
-    assert_eq!(state.coins_of("p1"), 3 - 1 + 8);
-    assert_eq!(state.coins_of("p2"), 3 + 5);
-}
-
-#[test]
-fn full_race_finishes_and_replays_to_an_identical_state() {
-    let game = common::play_full_race("golden");
-    assert_eq!(
-        game.state.phase,
-        Phase::Finished,
-        "the scripted race must reach the finish line"
-    );
-    assert!(game.log.len() > 20, "the race produced a real event log");
-    assert_eq!(game.log.len() as u64, game.state.seq);
-
-    let first = serde_json::to_string(&camelup_core::replay("golden", &game.log)).unwrap();
-    let second = serde_json::to_string(&camelup_core::replay("golden", &game.log)).unwrap();
-    assert_eq!(first, second, "replay must be byte-identical across runs");
-    assert_eq!(
-        first,
-        serde_json::to_string(&game.state).unwrap(),
-        "live folding and replay must agree"
-    );
-
-    // Every player's ledger balances: starting EP + all leg deltas + final deltas.
-    for player in &game.state.players {
-        let leg_sum: i64 = game
-            .state
-            .leg_results
-            .iter()
-            .filter_map(|r| r.deltas.get(&player.id).copied())
-            .sum();
-        assert!(
-            leg_sum.abs() <= 200,
-            "leg deltas are bounded for {}",
-            player.id
-        );
-        assert!(player.coins >= 0);
-    }
-}
-
-trait Coins {
-    fn coins_of(&self, id: &str) -> i64;
-}
-
-impl Coins for camelup_core::State {
-    fn coins_of(&self, id: &str) -> i64 {
-        self.player(id).map(|p| p.coins).unwrap_or(i64::MIN)
-    }
-}
-
-#[test]
-fn dice_in_pyramid_are_unique_and_reset_each_leg() {
-    let dice = all_dice();
-    assert_eq!(dice.len(), 6);
-    assert_eq!(
-        dice.iter()
-            .filter(|d| matches!(d, Die::Grey { .. }))
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn overall_kind_round_trips_through_json() {
-    let cmd = Command::BetOverall {
-        kind: OverallKind::Loser,
-        color: CamelColor::Red,
+    let place = Action::DesertTile {
+        space_idx: 5,
+        tile_type: DesertTileType::Oasis,
     };
-    let json = serde_json::to_string(&cmd).unwrap();
-    let back: Command = serde_json::from_str(&json).unwrap();
-    assert_eq!(cmd, back);
+    assert!(validate_action(&state, &place, "p1").is_ok());
+    state = apply(
+        &state,
+        &GameEvent::new(
+            "DESERT_TILE_PLACED",
+            json!({ "playerId": "p1", "spaceIdx": 5, "tileType": "oasis" }),
+        ),
+    );
+    // Advance back to p1
+    state.current_player_idx = 0;
+
+    // Same space + same side rejected
+    assert!(validate_action(&state, &place, "p1").is_err());
+
+    // Same space + flipped side allowed
+    let flip = Action::DesertTile {
+        space_idx: 5,
+        tile_type: DesertTileType::Mirage,
+    };
+    assert!(validate_action(&state, &flip, "p1").is_ok());
+    assert!(valid_desert_spaces(&state, "p1").contains(&5));
+    // Adjacent spaces blocked for p2
+    let p2_valid = valid_desert_spaces(&state, "p2");
+    assert!(!p2_valid.contains(&4));
+    assert!(!p2_valid.contains(&5));
+    assert!(!p2_valid.contains(&6));
 }
 
 #[test]
-fn grey_die_uses_the_shown_colour_when_neither_exception_applies() {
-    let mut state = racing_state(2);
-    state.spaces[10] = vec![crazy(CrazyColor::Black)];
-    state.spaces[12] = vec![crazy(CrazyColor::White)];
-
-    // No crazy camel carries a racing camel and they are not stacked, so the
-    // colour shown by the grey die picks the camel.
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::grey(CrazyColor::Black),
-            value: 2,
-        },
-    );
-
-    assert_eq!(
-        state.spaces[8],
-        vec![crazy(CrazyColor::Black)],
-        "black moves counterclockwise"
-    );
-    assert_eq!(state.spaces[12], vec![crazy(CrazyColor::White)], "white stays");
-    assert!(state.spaces[10].is_empty());
-}
-
-#[test]
-fn grey_die_moves_the_top_crazy_camel_when_one_sits_on_the_other() {
-    let mut state = racing_state(2);
-    // White sits directly on top of black; the roll shows black.
-    state.spaces[10] = vec![crazy(CrazyColor::Black), crazy(CrazyColor::White)];
-
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::grey(CrazyColor::Black),
-            value: 1,
-        },
-    );
-
-    assert_eq!(
-        state.spaces[9],
-        vec![crazy(CrazyColor::White)],
-        "the stacked exception overrides the shown colour: the top camel moves"
-    );
-    assert_eq!(state.spaces[10], vec![crazy(CrazyColor::Black)]);
-}
-
-#[test]
-fn grey_die_prefers_the_only_crazy_camel_carrying_a_racing_camel() {
-    let mut state = racing_state(2);
-    // Black carries a racer, white carries nobody; the roll shows white.
-    state.spaces[10] = vec![crazy(CrazyColor::Black), racing(CamelColor::Purple)];
-    state.spaces[13] = vec![crazy(CrazyColor::White)];
-
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::grey(CrazyColor::White),
-            value: 1,
-        },
-    );
-
-    assert_eq!(
-        state.spaces[9],
-        vec![crazy(CrazyColor::Black), racing(CamelColor::Purple)]
-    );
-    assert_eq!(state.spaces[13], vec![crazy(CrazyColor::White)]);
-}
-
-#[test]
-fn spectator_tile_stays_on_its_space_after_being_triggered() {
-    let mut state = racing_state(2);
-    state.spaces[5] = vec![racing(CamelColor::Blue)];
-    state.spectators.push(SpectatorTile {
-        owner: "p1".to_string(),
-        space: 7,
-        boo: false,
-    });
-
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 2,
-        },
-    );
-
-    assert_eq!(
-        state.spectators,
-        vec![SpectatorTile {
-            owner: "p1".to_string(),
-            space: 7,
-            boo: false,
-        }],
-        "the tile is not consumed: it stays for the rest of the leg"
-    );
-    assert_eq!(state.coins_of("p1"), 4);
-}
-
-#[test]
-fn booing_push_keeps_the_carried_stack_order_underneath() {
-    let mut state = racing_state(2);
-    state.spaces[5] = vec![racing(CamelColor::Blue), racing(CamelColor::Red)];
-    state.spaces[6] = vec![racing(CamelColor::Green)];
-    state.spectators.push(SpectatorTile {
-        owner: "p0".to_string(),
-        space: 7,
-        boo: true,
-    });
-
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 2,
-        },
-    );
-
-    assert_eq!(
-        state.spaces[7],
-        Vec::<Camel>::new(),
-        "blue carries red onto the tile, then the boo pushes the unit back"
-    );
-    assert_eq!(
-        state.spaces[6],
-        vec![
-            racing(CamelColor::Blue),
-            racing(CamelColor::Red),
-            racing(CamelColor::Green)
-        ],
-        "the whole unit goes underneath; its internal bottom→top order is kept"
-    );
-}
-
-#[test]
-fn a_unit_crossing_the_finish_together_ranks_the_top_camel_first() {
-    let mut state = racing_state(2);
-    // Green rides on blue's back; blue moves the pair over the line.
-    state.spaces[15] = vec![racing(CamelColor::Blue), racing(CamelColor::Green)];
-
-    let events = drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 2,
-        },
-    );
-
-    assert_eq!(state.phase, Phase::Finished);
-    assert_eq!(
-        state.finished,
-        vec![racing(CamelColor::Green), racing(CamelColor::Blue)],
-        "the camel on top is further ahead"
-    );
-    assert_eq!(
-        state.winner,
-        Some(CamelColor::Green),
-        "green crossed on top of blue and wins"
-    );
-    assert_eq!(
-        state.final_ranking[..2],
-        [CamelColor::Green, CamelColor::Blue]
-    );
-
-    // The final leg scoring uses the same ranking.
-    let ranking = events
-        .iter()
-        .find_map(|event| match event {
-            EventPayload::LegScored { ranking, .. } => Some(ranking.clone()),
-            _ => None,
-        })
-        .expect("a race-ending reveal scores the final leg");
-    assert_eq!(ranking[..2], [CamelColor::Green, CamelColor::Blue]);
-}
-
-#[test]
-fn the_starting_player_marker_passes_to_the_left_after_a_leg() {
-    let mut state = racing_state(3);
-    for (space, color) in [
-        (10, CamelColor::Blue),
-        (8, CamelColor::Green),
-        (6, CamelColor::Red),
-        (4, CamelColor::Purple),
-        (2, CamelColor::Yellow),
-    ] {
-        state.spaces[space] = vec![racing(color)];
-    }
-    state.revealed = vec![
-        camelup_core::RevealedDie {
-            die: Die::Racing {
-                color: CamelColor::Blue,
-            },
-            value: 1,
+fn multiple_finish_cards_on_same_camel_and_ties_share_rank() {
+    let mut rng = SeededRng::new(12);
+    let (mut state, _) = setup_two_player_game(&mut rng);
+    // p1 places 2 winner bets on Blue!
+    for _ in 0..2 {
+        state.current_player_idx = 0;
+        let act = Action::RaceBet {
+            camel_id: CamelColor::Blue,
+            bet_type: BetType::Winner,
         };
-        4
-    ];
-    state.dice_in_pyramid = vec![Die::grey(CrazyColor::White)];
-    assert_eq!(state.current_player, 0, "p0 takes the last die");
+        assert!(validate_action(&state, &act, "p1").is_ok());
+        let ev = action_to_event(&state, &act, "p1", &mut rng).unwrap();
+        state = apply(&state, &ev);
+    }
+    assert_eq!(state.players[0].race_cards_left, 3);
+    assert_eq!(state.overall_winner_bets.len(), 2);
 
-    drive(
-        &mut state,
-        Command::TakePyramidTicket {
-            die: Die::grey(CrazyColor::White),
-            value: 1,
-        },
-    );
-
-    assert_eq!(state.leg, 2);
-    assert_eq!(
-        state.start_player, 1,
-        "the marker passes to the player on p0's left"
-    );
-    assert_eq!(state.current_player, 1, "that player opens the new leg");
+    // Equal coins tie for rank 1
+    state.players[0].coins = 10;
+    state.players[1].coins = 10;
+    state.overall_winner_bets.clear();
+    let res = overall_scoring(&state, CamelColor::Blue, CamelColor::Red);
+    assert_eq!(res.final_standings[0].rank, 1);
+    assert_eq!(res.final_standings[1].rank, 1);
 }
 
 #[test]
-fn each_action_advances_the_turn() {
-    let mut state = racing_state(3);
-    assert_eq!(state.current_player, 0);
+fn full_ai_bot_race_and_replay_equality() {
+    let mut rng = SeededRng::new(1337);
+    let (mut state, mut events) = setup_two_player_game(&mut rng);
+    let mut steps = 0usize;
 
-    drive(
-        &mut state,
-        Command::TakeLegTicket {
-            color: CamelColor::Blue,
-        },
-    );
-    assert_eq!(state.current_player, 1);
+    while !state.game_over && steps < 500 {
+        steps += 1;
+        let cur = current_player(&state).unwrap().id.clone();
+        let mut act = ai_action(&state, &mut rng);
+        if validate_action(&state, &act, &cur).is_err() {
+            act = random_action(&state, &mut rng).unwrap();
+        }
+        let ev = action_to_event(&state, &act, &cur, &mut rng).unwrap();
+        state = apply(&state, &ev);
+        events.push(ev);
 
-    drive(
-        &mut state,
-        Command::BetOverall {
-            kind: OverallKind::Winner,
-            color: CamelColor::Blue,
-        },
-    );
-    assert_eq!(state.current_player, 2);
+        if state.race_finished {
+            let leg_part = leg_scoring(&state, state.leg, "finish");
+            let leg_ev = GameEvent::new(
+                "LEG_SCORED",
+                json!({
+                    "legNumber": state.leg,
+                    "endedBy": "finish",
+                    "order": leg_part.order,
+                    "payouts": leg_part.payouts,
+                    "breakdown": leg_part.breakdown,
+                    "lines": leg_part.lines,
+                }),
+            );
+            state = apply(&state, &leg_ev);
+            events.push(leg_ev);
 
-    drive(&mut state, Command::PlaceSpectator { space: 6, boo: true });
-    assert_eq!(state.current_player, 0);
+            let standings = state.standings();
+            let winner = state.winner_camel_id.unwrap_or(standings[0].id);
+            let loser = standings.last().unwrap().id;
+            let overall = overall_scoring(&state, winner, loser);
+            let race_ev = GameEvent::new(
+                "RACE_SCORED",
+                json!({
+                    "winner": winner,
+                    "loser": loser,
+                    "order": standings.iter().map(|s| s.id).collect::<Vec<_>>(),
+                    "payouts": overall.payouts,
+                    "breakdown": overall.breakdown,
+                    "lines": overall.lines,
+                    "finalStandings": overall.final_standings,
+                }),
+            );
+            state = apply(&state, &race_ev);
+            events.push(race_ev);
+        } else if state.pyramid_tickets_left == 0 {
+            let leg_part = leg_scoring(&state, state.leg, "tickets");
+            let leg_ev = GameEvent::new(
+                "LEG_SCORED",
+                json!({
+                    "legNumber": state.leg,
+                    "endedBy": "tickets",
+                    "order": leg_part.order,
+                    "payouts": leg_part.payouts,
+                    "breakdown": leg_part.breakdown,
+                    "lines": leg_part.lines,
+                }),
+            );
+            state = apply(&state, &leg_ev);
+            events.push(leg_ev);
+
+            let next_leg = state.leg + 1;
+            let first_idx = (state.leg as usize) % state.players.len();
+            let start_ev = GameEvent::new(
+                "LEG_STARTED",
+                json!({
+                    "legNumber": next_leg,
+                    "firstPlayerIdx": first_idx,
+                }),
+            );
+            state = apply(&state, &start_ev);
+            events.push(start_ev);
+        }
+    }
+
+    assert!(state.game_over, "race should finish within 500 actions");
+    assert_eq!(state.phase, Phase::Finished);
+    assert!(state.final_standings.is_some());
+    assert_eq!(project(&events), state);
 }
 
+#[test]
+fn hash_chain_matches_camelup_v2_event_format() {
+    // Exact event #1 from a real camelup-v2 table log!
+    let raw = r#"{"seq":1,"ts":1795938105893,"actor":"system","event":{"type":"TABLE_OPENED","payload":{"tableId":"G-6FC3199","label":"Table 00:41","shareToken":"CML-AL68-NYYE","tokenExpiresAt":1796024505890,"turnTimeoutSec":60}},"prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","hash":"f66ede9083c15b1b1e46b7617448190003f9b8d3ba9c67e142dca0ba0bceeb75"}"#;
+    let rec: StoredEvent = serde_json::from_str(raw).unwrap();
+    assert!(verify_stored_event(GENESIS_HASH, &rec));
+    let recomputed = compute_event_hash(GENESIS_HASH, rec.seq, rec.ts, &rec.actor, &rec.event);
+    assert_eq!(recomputed, rec.hash);
+}

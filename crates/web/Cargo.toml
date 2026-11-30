@@ -3,7 +3,7 @@ name = "camelup-web"
 version.workspace = true
 edition = "2024"
 license.workspace = true
-description = "wasm32 entry point: boots GPUI on the browser platform, mounts the board and wires the event-stream client."
+description = "Pure-Rust wasm32 entry point: GPUI board, WebAudio procedural sound FX, QR generator, offline solo engine, multiplayer client, and overlays."
 
 [lib]
 crate-type = ["cdylib"]
@@ -15,6 +15,7 @@ gpui-pre = { workspace = true }
 gpui-pre-web = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+qrcode = { version = "0.14", default-features = false }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
@@ -26,18 +27,36 @@ version = "0.3"
 features = [
   "Window",
   "Document",
-  "Storage",
-  "Crypto",
-  "EventSource",
-  "MessageEvent",
-  "Event",
-  "KeyboardEvent",
+  "Element",
   "HtmlElement",
   "HtmlInputElement",
+  "HtmlSelectElement",
+  "HtmlButtonElement",
+  "CssStyleDeclaration",
+  "Storage",
+  "Crypto",
+  "Event",
+  "KeyboardEvent",
   "Location",
+  "History",
+  "Navigator",
+  "Clipboard",
+  "Performance",
+  "UrlSearchParams",
   "Request",
   "RequestInit",
   "RequestCredentials",
   "Response",
   "Headers",
+  "AudioContext",
+  "AudioDestinationNode",
+  "AudioNode",
+  "AudioParam",
+  "OscillatorNode",
+  "OscillatorType",
+  "GainNode",
+  "BiquadFilterNode",
+  "BiquadFilterType",
+  "AudioBuffer",
+  "AudioBufferSourceNode",
 ]

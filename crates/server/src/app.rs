@@ -1,878 +1,2484 @@
-//! The axum app: token gate, API routes, SSE and static wasm hosting.
-//!
-//! Every route — including `/api/health` and static files — sits behind
-//! [`auth`], which accepts `?token=` or the `camelup_token` cookie and answers
-//! `401` otherwise. `GET /` with a query token sets the cookie and redirects to
-//! the same URL without it, so the browser never keeps the token in the address
-//! bar or in `Referer` headers.
+//! HTTP router, presence tracker, lazy bots/turn clock, long polling, SSE, and static hosting.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::path::{Component, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use axum::body::{Body, Bytes};
-use axum::extract::{Path as UrlPath, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use axum::middleware::{self, Next};
+use axum::body::Body;
+use axum::extract::{Path, Query, State as AxumState};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
-use camelup_core::{CamelColor, Command, CrazyColor, Die, State as GameState};
+use axum::Router;
+use camelup_core::{
+    action_to_event, ai_action, current_player, leg_scoring, overall_scoring, random_action,
+    roll_initial_placements, validate_action, Action, GameEvent, Phase, RngSource, SeatKind,
+    State, StoredEvent, AI_NAMES, SEAT_COUNT_MAX, SEAT_COUNT_MIN,
+};
 use rand::Rng;
-use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, Notify};
 
-use crate::store::{Snapshot, Store, StoreError, StoredEvent};
-use crate::token::Token;
+use crate::auth::{
+    check_password, cookie_value_any, format_set_cookie, is_configured, new_share_token, now_ms,
+    password_fingerprint, random_hex, set_password, sign_cookie, verify_cookie, AdminCookiePayload,
+    LoginRateLimiter, PlayerCookiePayload, ADMIN_COOKIE, LEGACY_ADMIN_COOKIE, LEGACY_PLAYER_COOKIE,
+    MIN_PASSWORD_LENGTH, PLAYER_COOKIE,
+};
+use crate::store::{LoadedTable, Store};
 
-/// Name of the auth cookie set on the first `?token=` hit.
-pub const COOKIE_NAME: &str = "camelup_token";
-/// 30 days, per the contract.
-pub const COOKIE_MAX_AGE: u64 = 2_592_000;
+const POLL_HOLD_MS: u64 = 25_000;
+const POLL_TICK_MS: u64 = 350;
+const BOT_DELAY_MS: u64 = 1_150;
+const CEREMONY_BOT_DELAY_MS: u64 = 4_500;
+const AWAY_BOT_DELAY_MS: u64 = 1_400;
+const PRESENCE_STALE_MS: u64 = 15_000;
+const HOST_GRACE_MS: u64 = 25_000;
+const PLAYER_COOKIE_MAX_AGE_MS: u64 = 60 * 24 * 3600 * 1000;
+const PLAYER_COOKIE_MAX_AGE_SEC: u64 = 30 * 24 * 3600;
+const ADMIN_COOKIE_MAX_AGE_MS: u64 = 12 * 3600 * 1000;
+const ADMIN_COOKIE_MAX_AGE_SEC: u64 = 12 * 3600;
 
-#[derive(Clone)]
+struct ThreadRngAdapter;
+
+impl RngSource for ThreadRngAdapter {
+    fn next_f64(&mut self) -> f64 {
+        rand::rng().random::<f64>()
+    }
+}
+
 pub struct AppState {
     pub store: Arc<Store>,
-    pub token: Arc<Token>,
-    pub dist_dir: Arc<PathBuf>,
-    pub default_room: Arc<str>,
+    pub dist_dir: PathBuf,
+    pub password_file: PathBuf,
+    pub secret: String,
+    pub started_at: u64,
+    pub presence: Mutex<HashMap<String, HashMap<String, u64>>>,
+    pub table_notify: Mutex<HashMap<String, Arc<Notify>>>,
+    pub table_tx: Mutex<HashMap<String, broadcast::Sender<StoredEvent>>>,
+    pub login_limiter: LoginRateLimiter,
 }
 
 impl AppState {
-    pub fn new(store: Store, token: Token, dist_dir: PathBuf, default_room: &str) -> Self {
+    pub fn new(
+        store: Arc<Store>,
+        dist_dir: PathBuf,
+        password_file: PathBuf,
+        secret: String,
+    ) -> Self {
         AppState {
-            store: Arc::new(store),
-            token: Arc::new(token),
-            dist_dir: Arc::new(dist_dir),
-            default_room: Arc::from(default_room),
+            store,
+            dist_dir,
+            password_file,
+            secret,
+            started_at: now_ms(),
+            presence: Mutex::new(HashMap::new()),
+            table_notify: Mutex::new(HashMap::new()),
+            table_tx: Mutex::new(HashMap::new()),
+            login_limiter: LoginRateLimiter::default(),
         }
+    }
+
+    fn notifier(&self, table_id: &str) -> Arc<Notify> {
+        let mut map = self.table_notify.lock().unwrap();
+        map.entry(table_id.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    fn broadcaster(&self, table_id: &str) -> broadcast::Sender<StoredEvent> {
+        let mut map = self.table_tx.lock().unwrap();
+        map.entry(table_id.to_string())
+            .or_insert_with(|| {
+                let (tx, _) = broadcast::channel(512);
+                tx
+            })
+            .clone()
+    }
+
+    fn notify_table(&self, table_id: &str, rec: Option<&StoredEvent>) {
+        self.notifier(table_id).notify_waiters();
+        if let Some(ev) = rec {
+            let _ = self.broadcaster(table_id).send(ev.clone());
+        }
+    }
+
+    fn append(&self, table_id: &str, event: GameEvent, actor: &str) -> anyhow::Result<StoredEvent> {
+        let rec = self.store.append(table_id, event, actor)?;
+        self.notify_table(table_id, Some(&rec));
+        Ok(rec)
+    }
+
+    // -----------------------------------------------------------------------
+    // Presence helpers
+    // -----------------------------------------------------------------------
+
+    fn touch(&self, table_id: &str, sid: &str) {
+        if table_id.is_empty() || sid.is_empty() {
+            return;
+        }
+        let mut map = self.presence.lock().unwrap();
+        map.entry(table_id.to_string())
+            .or_default()
+            .insert(sid.to_string(), now_ms());
+    }
+
+    fn last_seen(&self, table_id: &str, sid: &str) -> u64 {
+        self.presence
+            .lock()
+            .unwrap()
+            .get(table_id)
+            .and_then(|t| t.get(sid))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn is_connected(&self, table_id: &str, sid: &str) -> bool {
+        !sid.is_empty() && now_ms().saturating_sub(self.last_seen(table_id, sid)) < PRESENCE_STALE_MS
+    }
+
+    fn host_missing(&self, table_id: &str, host_sid: &str) -> bool {
+        if host_sid.is_empty() {
+            return false;
+        }
+        let seen = self.last_seen(table_id, host_sid);
+        if seen > 0 {
+            return now_ms().saturating_sub(seen) > PRESENCE_STALE_MS;
+        }
+        now_ms().saturating_sub(self.started_at) > HOST_GRACE_MS
+    }
+
+    // -----------------------------------------------------------------------
+    // Session & token helpers
+    // -----------------------------------------------------------------------
+
+    fn player_session(&self, headers: &HeaderMap) -> Option<PlayerCookiePayload> {
+        let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
+        let raw = cookie_value_any(cookie_hdr, &[PLAYER_COOKIE, LEGACY_PLAYER_COOKIE])?;
+        let (payload, _) = verify_cookie::<PlayerCookiePayload>(
+            &self.secret,
+            &raw,
+            Some(PLAYER_COOKIE_MAX_AGE_MS),
+        )?;
+        Some(payload)
+    }
+
+    fn admin_session(&self, headers: &HeaderMap) -> Option<AdminCookiePayload> {
+        let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
+        let raw = cookie_value_any(cookie_hdr, &[ADMIN_COOKIE, LEGACY_ADMIN_COOKIE])?;
+        let (payload, _) = verify_cookie::<AdminCookiePayload>(
+            &self.secret,
+            &raw,
+            Some(ADMIN_COOKIE_MAX_AGE_MS),
+        )?;
+        if !payload.admin {
+            return None;
+        }
+        if payload.pwf != password_fingerprint(&self.password_file) {
+            return None;
+        }
+        Some(payload)
+    }
+
+    fn is_revoked_session(&self, sess: &PlayerCookiePayload, table_id: Option<&str>) -> bool {
+        let tid = table_id.unwrap_or(&sess.table_id);
+        let Some(st) = self.store.state(tid) else {
+            return false;
+        };
+        if st.token_revoked {
+            return true;
+        }
+        st.revoked_sids.iter().any(|s| s == &sess.sid)
+    }
+
+    fn resolve_target_table(
+        &self,
+        headers: &HeaderMap,
+        query: &HashMap<String, String>,
+        body: Option<&Value>,
+    ) -> (Option<String>, String) {
+        let raw_tok = sanitize_token(
+            body.and_then(|b| b.get("token").and_then(Value::as_str))
+                .or_else(|| query.get("t").map(String::as_str))
+                .unwrap_or(""),
+        );
+        if !raw_tok.is_empty() {
+            if let Some((_, rec)) = self.store.resolve_token(&raw_tok) {
+                return (Some(rec.table_id), raw_tok);
+            }
+            return (None, raw_tok);
+        }
+        if let Some(tid) = body
+            .and_then(|b| b.get("tableId").and_then(Value::as_str))
+            .or_else(|| query.get("table").map(String::as_str))
+            .filter(|s| !s.is_empty())
+        {
+            return (Some(tid.to_string()), String::new());
+        }
+        if let Some(sess) = self.player_session(headers) {
+            if !sess.table_id.is_empty() {
+                return (Some(sess.table_id), String::new());
+            }
+        }
+        (None, String::new())
+    }
+
+    // -----------------------------------------------------------------------
+    // Game flow, presence transfer, turn clock & bots
+    // -----------------------------------------------------------------------
+
+    fn start_round(&self, table_id: &str) -> Result<(), String> {
+        let Some(d) = self.store.load(table_id) else {
+            return Err("Table not found.".to_string());
+        };
+        let mut roster = d.state.seats.clone();
+        roster.sort_by_key(|s| s.seat);
+        if roster.len() < SEAT_COUNT_MIN {
+            return Err(format!(
+                "Add at least {SEAT_COUNT_MIN} seats (players and robots)."
+            ));
+        }
+
+        let mut used_names: HashSet<String> = roster
+            .iter()
+            .filter(|r| r.kind == SeatKind::Ai && !r.name.is_empty())
+            .map(|r| r.name.clone())
+            .collect();
+
+        let mut players = Vec::with_capacity(roster.len());
+        for row in &roster {
+            if row.kind == SeatKind::Human {
+                if let Some(sid) = &row.sid {
+                    players.push(json!({
+                        "pid": row.pid.clone().unwrap_or_else(|| format!("p-{}", row.seat)),
+                        "sid": sid,
+                        "name": row.name,
+                        "seat": row.seat,
+                        "isAI": false
+                    }));
+                    continue;
+                }
+            }
+            let name = if row.kind == SeatKind::Ai && !row.name.is_empty() {
+                row.name.clone()
+            } else {
+                let fresh = AI_NAMES
+                    .iter()
+                    .find(|&&n| !used_names.contains(n))
+                    .map(|&n| n.to_string())
+                    .unwrap_or_else(|| format!("Bot {}", row.seat + 1));
+                used_names.insert(fresh.clone());
+                fresh
+            };
+            players.push(json!({
+                "pid": format!("ai-{table_id}-{}", row.seat),
+                "sid": format!("bot-{table_id}-{}", row.seat),
+                "name": name,
+                "seat": row.seat,
+                "isAI": true
+            }));
+        }
+
+        let empty_stacks: Vec<Vec<String>> = vec![Vec::new(); 16];
+        self.append(
+            table_id,
+            GameEvent::new(
+                "GAME_STARTED",
+                json!({
+                    "players": players,
+                    "initialStacks": empty_stacks,
+                    "firstPlayerIdx": 0
+                }),
+            ),
+            "system",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut rng = ThreadRngAdapter;
+        for placement in roll_initial_placements(&mut rng) {
+            self.append(
+                table_id,
+                GameEvent::new(
+                    "CAMEL_PLACED",
+                    serde_json::to_value(placement).unwrap_or_default(),
+                ),
+                "system",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn post_process(&self, table_id: &str) {
+        let Some(st) = self.store.state(table_id) else {
+            return;
+        };
+        if st.phase != Phase::Playing {
+            return;
+        }
+
+        if st.race_finished {
+            let leg_part = leg_scoring(&st, st.leg, "finish");
+            let _ = self.append(
+                table_id,
+                GameEvent::new(
+                    "LEG_SCORED",
+                    json!({
+                        "legNumber": st.leg,
+                        "endedBy": "finish",
+                        "order": leg_part.order,
+                        "payouts": leg_part.payouts,
+                        "breakdown": leg_part.breakdown,
+                        "lines": leg_part.lines,
+                    }),
+                ),
+                "system",
+            );
+
+            let Some(st2) = self.store.state(table_id) else {
+                return;
+            };
+            let standings = st2.standings();
+            let winner = st2
+                .winner_camel_id
+                .or_else(|| standings.first().map(|s| s.id))
+                .unwrap_or(camelup_core::CamelColor::Blue);
+            let loser = standings
+                .last()
+                .map(|s| s.id)
+                .unwrap_or(camelup_core::CamelColor::Red);
+            let overall = overall_scoring(&st2, winner, loser);
+            let mut combined_lines = leg_part.lines;
+            combined_lines.extend(overall.lines);
+            let _ = self.append(
+                table_id,
+                GameEvent::new(
+                    "RACE_SCORED",
+                    json!({
+                        "winner": winner,
+                        "loser": loser,
+                        "order": standings.iter().map(|s| s.id).collect::<Vec<_>>(),
+                        "payouts": overall.payouts,
+                        "breakdown": overall.breakdown,
+                        "lines": combined_lines,
+                        "finalStandings": overall.final_standings,
+                    }),
+                ),
+                "system",
+            );
+            return;
+        }
+
+        if st.pyramid_tickets_left == 0 && !st.race_finished {
+            let leg_part = leg_scoring(&st, st.leg, "tickets");
+            let _ = self.append(
+                table_id,
+                GameEvent::new(
+                    "LEG_SCORED",
+                    json!({
+                        "legNumber": st.leg,
+                        "endedBy": "tickets",
+                        "order": leg_part.order,
+                        "payouts": leg_part.payouts,
+                        "breakdown": leg_part.breakdown,
+                        "lines": leg_part.lines,
+                    }),
+                ),
+                "system",
+            );
+            let next_leg = st.leg + 1;
+            let first_idx = if st.players.is_empty() {
+                0
+            } else {
+                (st.leg as usize) % st.players.len()
+            };
+            let _ = self.append(
+                table_id,
+                GameEvent::new(
+                    "LEG_STARTED",
+                    json!({
+                        "legNumber": next_leg,
+                        "firstPlayerIdx": first_idx,
+                    }),
+                ),
+                "system",
+            );
+        }
+    }
+
+    fn advance_presence(&self, table_id: &str) -> bool {
+        let Some(d) = self.store.load(table_id) else {
+            return false;
+        };
+        let Some(host_sid) = d.state.host_sid.as_deref() else {
+            return false;
+        };
+        if !self.host_missing(table_id, host_sid) {
+            return false;
+        }
+        let next = d.state.seats.iter().find(|row| {
+            row.kind == SeatKind::Human
+                && row
+                    .sid
+                    .as_deref()
+                    .map(|s| s != host_sid && self.is_connected(table_id, s))
+                    .unwrap_or(false)
+        });
+        let Some(next) = next else {
+            return false;
+        };
+        let _ = self.append(
+            table_id,
+            GameEvent::new(
+                "HOST_TRANSFERRED",
+                json!({
+                    "fromSid": host_sid,
+                    "toSid": next.sid,
+                    "seat": next.seat,
+                }),
+            ),
+            "system",
+        );
+        true
+    }
+
+    fn advance_clock(&self, table_id: &str) -> bool {
+        let Some(d) = self.store.load(table_id) else {
+            return false;
+        };
+        if d.state.phase != Phase::Playing || d.state.game_over {
+            return false;
+        }
+        let Some(cur) = current_player(&d.state).cloned() else {
+            return false;
+        };
+        if cur.is_ai {
+            return false;
+        }
+
+        let elapsed = now_ms().saturating_sub(d.last_ts);
+        let away = !cur.sid.is_empty() && !self.is_connected(table_id, &cur.sid);
+        let mut rng = ThreadRngAdapter;
+
+        if away {
+            if elapsed < AWAY_BOT_DELAY_MS {
+                return false;
+            }
+            let _ = self.append(
+                table_id,
+                GameEvent::new("AUTO_MOVED", json!({ "playerId": cur.id })),
+                "clock",
+            );
+            let Some(fresh) = self.store.load(table_id) else {
+                return false;
+            };
+            let mut act = ai_action(&fresh.state, &mut rng);
+            if validate_action(&fresh.state, &act, &cur.id).is_err() {
+                act = random_action(&fresh.state, &mut rng).unwrap_or(Action::Shake);
+            }
+            if let Some(ev) = action_to_event(&fresh.state, &act, &cur.id, &mut rng) {
+                let _ = self.append(table_id, ev, "clock");
+                self.post_process(table_id);
+                return true;
+            }
+            return false;
+        }
+
+        let timeout = d.state.turn_timeout_sec as u64;
+        if timeout == 0 || elapsed < timeout * 1000 {
+            return false;
+        }
+        let _ = self.append(
+            table_id,
+            GameEvent::new("TURN_TIMED_OUT", json!({ "playerId": cur.id })),
+            "clock",
+        );
+        let Some(fresh) = self.store.load(table_id) else {
+            return false;
+        };
+        let act = random_action(&fresh.state, &mut rng).unwrap_or(Action::Shake);
+        if let Some(ev) = action_to_event(&fresh.state, &act, &cur.id, &mut rng) {
+            let _ = self.append(table_id, ev, "clock");
+            self.post_process(table_id);
+            return true;
+        }
+        false
+    }
+
+    fn advance_bots(&self, table_id: &str) -> bool {
+        let Some(d) = self.store.load(table_id) else {
+            return false;
+        };
+        if d.state.phase != Phase::Playing || d.state.game_over {
+            return false;
+        }
+        let Some(cur) = current_player(&d.state).cloned() else {
+            return false;
+        };
+        if !cur.is_ai {
+            return false;
+        }
+        let last_type = d
+            .recent_events
+            .last()
+            .map(|e| e.event.event_type.as_str())
+            .unwrap_or("");
+        let min_delay = if last_type == "CAMEL_PLACED" || last_type == "LEG_STARTED" {
+            CEREMONY_BOT_DELAY_MS
+        } else {
+            BOT_DELAY_MS
+        };
+        if now_ms().saturating_sub(d.last_ts) < min_delay {
+            return false;
+        }
+        let mut rng = ThreadRngAdapter;
+        let mut act = ai_action(&d.state, &mut rng);
+        if validate_action(&d.state, &act, &cur.id).is_err() {
+            act = Action::Shake;
+        }
+        if let Some(ev) = action_to_event(&d.state, &act, &cur.id, &mut rng) {
+            let _ = self.append(table_id, ev, &cur.id);
+            self.post_process(table_id);
+            return true;
+        }
+        false
+    }
+
+    fn do_action(&self, table_id: &str, pid: &str, action: &Action) -> Result<u64, (StatusCode, String)> {
+        let Some(d) = self.store.load(table_id) else {
+            return Err((StatusCode::NOT_FOUND, "Unknown table.".to_string()));
+        };
+        if let Err(err) = validate_action(&d.state, action, pid) {
+            return Err((StatusCode::CONFLICT, err));
+        }
+        let mut rng = ThreadRngAdapter;
+        let Some(ev) = action_to_event(&d.state, action, pid, &mut rng) else {
+            return Err((StatusCode::BAD_REQUEST, "Unsupported action.".to_string()));
+        };
+        self.append(table_id, ev, pid)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        self.post_process(table_id);
+        Ok(self.store.load(table_id).map(|t| t.seq).unwrap_or(0))
+    }
+
+    fn view_for(&self, table_id: &str, sid: Option<&str>, is_admin: bool) -> Option<Value> {
+        let d = self.store.load(table_id)?;
+        let st = &d.state;
+        let my_seats: Vec<_> = sid
+            .map(|s| {
+                st.seats
+                    .iter()
+                    .filter(|row| row.sid.as_deref() == Some(s))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let my_players: Vec<_> = sid
+            .map(|s| st.players.iter().filter(|p| p.sid == s).collect())
+            .unwrap_or_default();
+        let cur = current_player(st);
+        let token_active = is_token_active(st).is_ok();
+        let turn_deadline = if st.phase == Phase::Playing && st.turn_timeout_sec > 0 {
+            let base = if d.last_ts > 0 { d.last_ts } else { now_ms() };
+            Some(base + (st.turn_timeout_sec as u64) * 1000)
+        } else {
+            None
+        };
+
+        let recent_events: Vec<Value> = d
+            .recent_events
+            .iter()
+            .map(|rec| {
+                json!({
+                    "seq": rec.seq,
+                    "ts": rec.ts,
+                    "type": rec.event.event_type,
+                    "payload": rec.event.payload,
+                })
+            })
+            .collect();
+
+        let seats_json: Vec<Value> = st
+            .seats
+            .iter()
+            .map(|row| {
+                let connected = row
+                    .sid
+                    .as_deref()
+                    .map(|s| self.is_connected(table_id, s))
+                    .unwrap_or(false);
+                json!({
+                    "seat": row.seat,
+                    "kind": row.kind,
+                    "sid": row.sid,
+                    "pid": row.pid,
+                    "name": row.name,
+                    "connected": connected,
+                })
+            })
+            .collect();
+
+        let players_json: Vec<Value> = st
+            .players
+            .iter()
+            .map(|pl| {
+                let connected = if pl.is_ai {
+                    true
+                } else {
+                    self.is_connected(table_id, &pl.sid)
+                };
+                let mut val = serde_json::to_value(pl).unwrap_or(json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("connected".to_string(), Value::Bool(connected));
+                }
+                val
+            })
+            .collect();
+
+        let first_seat = my_seats
+            .first()
+            .map(|s| s.seat)
+            .or_else(|| my_players.first().map(|p| p.seat));
+        let first_name = my_seats
+            .first()
+            .map(|s| s.name.as_str())
+            .or_else(|| my_players.first().map(|p| p.name.as_str()));
+
+        Some(json!({
+            "tableId": table_id,
+            "label": st.label,
+            "seq": d.seq,
+            "phase": st.phase,
+            "shareToken": st.share_token,
+            "tokenExpiresAt": st.token_expires_at,
+            "tokenRevoked": st.token_revoked,
+            "tokenActive": token_active,
+            "turnDeadline": turn_deadline,
+            "state": st,
+            "recentEvents": recent_events,
+            "seats": seats_json,
+            "players": players_json,
+            "you": {
+                "sid": sid,
+                "isAdmin": is_admin,
+                "spectating": my_seats.is_empty() && my_players.is_empty(),
+                "seats": my_seats.iter().map(|s| json!({ "seat": s.seat, "name": s.name, "pid": s.pid })).collect::<Vec<_>>(),
+                "seat": first_seat,
+                "name": first_name,
+                "isHost": is_host(st, sid) || is_admin,
+                "isPlayer": !my_players.is_empty(),
+                "isCurrent": cur.map(|c| sid == Some(c.sid.as_str())).unwrap_or(false),
+            }
+        }))
+    }
+
+    fn public_table_info(
+        &self,
+        table_id: &str,
+        d: &LoadedTable,
+        sess: Option<&PlayerCookiePayload>,
+    ) -> Value {
+        let st = &d.state;
+        let my_seats: Vec<usize> = sess
+            .map(|s| {
+                st.seats
+                    .iter()
+                    .filter(|r| r.sid.as_deref() == Some(s.sid.as_str()))
+                    .map(|r| r.seat)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let seats: Vec<Value> = st
+            .seats
+            .iter()
+            .map(|row| {
+                let connected = row
+                    .sid
+                    .as_deref()
+                    .map(|s| self.is_connected(table_id, s))
+                    .unwrap_or(false);
+                json!({
+                    "seat": row.seat,
+                    "kind": row.kind,
+                    "name": if row.kind == SeatKind::Human && row.sid.is_none() { "" } else { row.name.as_str() },
+                    "mine": sess.map(|s| row.sid.as_deref() == Some(s.sid.as_str())).unwrap_or(false),
+                    "isHost": row.kind == SeatKind::Human && row.sid.is_some() && row.sid == st.host_sid,
+                    "connected": connected,
+                })
+            })
+            .collect();
+        json!({
+            "exists": true,
+            "valid": true,
+            "tableId": table_id,
+            "seq": d.seq,
+            "label": st.label,
+            "shareToken": st.share_token,
+            "phase": st.phase,
+            "round": st.round,
+            "seatCount": st.seat_count,
+            "aiCount": st.ai_count,
+            "turnTimeoutSec": st.turn_timeout_sec,
+            "tokenExpiresAt": st.token_expires_at,
+            "hostSid": st.host_sid,
+            "mySeats": my_seats,
+            "seats": seats,
+        })
     }
 }
 
-/// Build the router. `dist` is served as-is; everything else is API + SSE.
-pub fn router(state: AppState) -> Router {
+pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/", get(index))
-        .route("/index.html", get(index))
         .route("/api/health", get(health))
-        .route("/api/state", get(state_handler))
-        .route("/api/events", get(events_handler))
-        .route("/api/replay", get(replay_handler))
-        .route("/api/stream", get(stream_handler))
-        .route("/api/command", post(command_handler))
-        .route("/{*path}", get(static_handler))
-        .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .route("/api/table", get(get_table))
+        .route("/api/house", get(get_table))
+        .route("/api/table/poll", get(poll_table))
+        .route("/api/join", post(join_table))
+        .route("/api/lobby/seat", post(lobby_add_seat))
+        .route("/api/lobby/remove", post(lobby_remove_seat))
+        .route("/api/lobby/token/rotate", post(lobby_rotate_token))
+        .route("/api/lobby/token/revoke", post(lobby_revoke_token))
+        .route("/api/lobby/timer", post(lobby_set_timer))
+        .route("/api/lobby/rename", post(lobby_rename))
+        .route("/api/lobby/revoke", post(lobby_revoke_player))
+        .route("/api/heartbeat", post(heartbeat))
+        .route("/api/state", get(get_state))
+        .route("/api/poll", get(poll_state))
+        .route("/api/stream", get(stream_events))
+        .route("/api/start", post(start_game))
+        .route("/api/action", post(submit_action))
+        .route("/api/reset", post(reset_round))
+        .route("/api/game/events", get(get_game_events))
+        .route("/api/admin/status", get(admin_status))
+        .route("/api/admin/setup", post(admin_setup))
+        .route("/api/admin/login", post(admin_login))
+        .route("/api/admin/change-password", post(admin_change_password))
+        .route("/api/admin/logout", post(admin_logout))
+        .route(
+            "/api/admin/games",
+            get(admin_list_games)
+                .post(admin_create_game)
+                .delete(admin_delete_game),
+        )
+        .route(
+            "/api/admin/game",
+            post(admin_create_game).delete(admin_delete_game),
+        )
+        .route("/api/admin/replay", get(admin_replay))
+        .route("/api/admin/important-events", get(admin_important_events))
+        .route("/api/admin/events", get(admin_events))
+        .route("/favicon.ico", get(serve_favicon))
+        .route("/", get(serve_index))
+        .route("/{*path}", get(serve_static))
         .with_state(state)
 }
 
-// ---------------------------------------------------------------- token gate
+// ---------------------------------------------------------------------------
+// Utility helpers
+// ---------------------------------------------------------------------------
 
-/// Query/cookie parameters holding the token.
-fn presented_tokens(req: &Request) -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Some(query) = req.uri().query() {
-        for pair in query.split('&') {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            if key == "token" && !value.is_empty() {
-                candidates.push(percent_decode(value));
-                break;
-            }
-        }
-    }
-    candidates.extend(cookie_tokens(req.headers()));
-    candidates
+fn json_resp(status: StatusCode, body: Value) -> Response {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from(bytes))
+        .unwrap()
 }
 
-/// Every value presented for [`COOKIE_NAME`], in header order, across all
-/// `Cookie` headers.
-///
-/// A browser sends one cookie *per matching `Path`* when duplicates exist, most
-/// specific path first — a stale `camelup_token` pinned to `/camelup` therefore
-/// arrives before the live `Path=/` one.
-fn cookie_tokens(headers: &HeaderMap) -> Vec<String> {
-    let mut values = Vec::new();
-    for value in headers.get_all(header::COOKIE) {
-        let Ok(raw) = value.to_str() else { continue };
-        for pair in raw.split(';') {
-            let pair = pair.trim();
-            let Some((name, value)) = pair.split_once('=') else {
-                continue;
-            };
-            if name == COOKIE_NAME && !value.is_empty() {
-                values.push(value.to_string());
-            }
-        }
-    }
-    values
-}
-
-/// The candidate that authenticates, if any.
-///
-/// Every candidate is compared, and `|=` (bitwise or, unlike `||`) does not
-/// short-circuit: the scan does not stop at the first mismatching cookie, so a
-/// stale `camelup_token` at a narrower path can never shadow a valid one. The
-/// comparison itself is constant-time inside [`Token::matches`].
-fn authorized_candidate<'a>(token: &Token, candidates: &'a [String]) -> Option<&'a String> {
-    let mut accepted: Option<&String> = None;
-    let mut any = false;
-    for candidate in candidates {
-        let hit = token.matches(candidate);
-        if hit && accepted.is_none() {
-            accepted = Some(candidate);
-        }
-        any |= hit;
-    }
-    if any {
-        accepted
-    } else {
-        None
-    }
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
-                out.push(high * 16 + low);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Drop `token=` from a raw query string. Returns `None` when it was absent.
-fn strip_token_param(query: &str) -> Option<String> {
-    let mut found = false;
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            if pair.is_empty() {
-                return false;
-            }
-            let (key, _) = pair.split_once('=').unwrap_or((pair, ""));
-            if key == "token" {
-                found = true;
-                false
-            } else {
-                true
-            }
-        })
-        .collect();
-    if found {
-        Some(kept.join("&"))
-    } else {
-        None
-    }
-}
-
-fn unauthorized(path: &str) -> Response {
-    if path.starts_with("/api/") {
-        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response()
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            "unauthorized",
-        )
-            .into_response()
-    }
-}
-
-/// Paths an earlier build could have pinned `camelup_token` to. A browser sends
-/// a cookie for the most specific matching path first, so these have to be
-/// expired on success or the stale value keeps shadowing the good one.
-const SHADOWED_COOKIE_PATHS: [&str; 2] = ["/camelup", "/camelup/"];
-
-/// The `Set-Cookie` values for a successful handshake: the live token at
-/// `Path=/`, plus a `Max-Age=0` expiry for every path that can shadow it, so a
-/// browser carrying the stale cookie is repaired by this very visit.
-fn handshake_cookies(token: &str) -> Vec<String> {
-    let mut cookies = vec![format!(
-        "{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Secure; Path=/; Max-Age={COOKIE_MAX_AGE}"
-    )];
-    for path in SHADOWED_COOKIE_PATHS {
-        cookies.push(format!(
-            "{COOKIE_NAME}=; HttpOnly; SameSite=Strict; Secure; Path={path}; Max-Age=0"
-        ));
-    }
-    cookies
-}
-
-fn redirect_with_cookie(path: &str, rest_query: &str, token: &str) -> Response {
-    // Relative Location: the app may be mounted under a path prefix (nginx
-    // `location /camelup/`), so resolving against the request URL keeps the
-    // prefix instead of sending the browser to the host root.
-    let target = if path == "/" || path == "/index.html" {
-        "./"
-    } else {
-        path
-    };
-    let location = if rest_query.is_empty() {
-        target.to_string()
-    } else {
-        format!("{target}?{rest_query}")
-    };
-
+fn json_with_cookies(status: StatusCode, body: Value, cookies: &[String]) -> Response {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
     let mut builder = Response::builder()
-        .status(StatusCode::FOUND)
-        .header(header::LOCATION, location)
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::VARY, "Cookie");
-    for cookie in handshake_cookies(token) {
-        if let Ok(value) = HeaderValue::from_str(&cookie) {
-            builder = builder.header(header::SET_COOKIE, value);
+        .status(status)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff");
+    for c in cookies {
+        if let Ok(hv) = HeaderValue::from_str(c) {
+            builder = builder.header(SET_COOKIE, hv);
         }
     }
-    builder
-        .body(Body::empty())
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    builder.body(Body::from(bytes)).unwrap()
 }
 
-/// Redact the token from anything that might reach a log line.
-fn redact_uri(req: &Request) -> String {
-    let path = req.uri().path();
-    match req.uri().query() {
-        None => path.to_string(),
-        Some(query) => {
-            let redacted = query
-                .split('&')
-                .map(|pair| {
-                    let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-                    if key == "token" {
-                        format!("{key}=***")
-                    } else if value.is_empty() {
-                        key.to_string()
-                    } else {
-                        format!("{key}={value}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("&");
-            format!("{path}?{redacted}")
-        }
-    }
+fn is_secure(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim() == "https")
+        .unwrap_or(false)
 }
 
-async fn auth(State(app): State<AppState>, req: Request, next: Next) -> Response {
-    let candidates = presented_tokens(&req);
-    let accepted = authorized_candidate(&app.token, &candidates);
-    let authorized = accepted.is_some();
-
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let logged = redact_uri(&req);
-
-    let response = if !authorized {
-        unauthorized(&path)
-    } else if (path == "/" || path == "/index.html")
-        && (method == Method::GET || method == Method::HEAD)
-    {
-        // `HEAD` takes the same branch on purpose: curl -I is how an operator
-        // (or a monitor) checks the handshake, and it must see the cookies.
-        match req.uri().query().and_then(strip_token_param) {
-            Some(rest) => redirect_with_cookie(
-                &path,
-                &rest,
-                accepted.map(String::as_str).unwrap_or_default(),
-            ),
-            None => next.run(req).await,
-        }
-    } else {
-        next.run(req).await
-    };
-
-    tracing::info!(
-        method = %method,
-        uri = %logged,
-        status = response.status().as_u16(),
-        "request"
-    );
-    response
+fn client_ip(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
-// ---------------------------------------------------------------------- API
-
-#[derive(Debug, Deserialize)]
-struct RoomQuery {
-    room: Option<String>,
-    since: Option<u64>,
+fn sanitize_token(raw: &str) -> String {
+    raw.trim()
+        .to_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(16)
+        .collect()
 }
 
-fn room_of(query_room: Option<String>, app: &AppState) -> String {
-    query_room.unwrap_or_else(|| app.default_room.to_string())
+fn sanitize_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(16)
+        .collect()
 }
 
-fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": message.into() }))).into_response()
+fn sanitize_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(32)
+        .collect()
 }
 
-fn store_error(err: StoreError) -> Response {
-    match err {
-        StoreError::RoomNotFound(room) => json_error(StatusCode::NOT_FOUND, format!("unknown room: {room}")),
-        StoreError::InvalidRoomName(room) => {
-            json_error(StatusCode::BAD_REQUEST, format!("invalid room name: {room:?}"))
-        }
-        StoreError::BrokenChain { room, reason } => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("room {room} log is not a valid hash chain: {reason}"),
-        ),
-        StoreError::Io(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("event store: {err}")),
-        StoreError::Json(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("event store: {err}")),
+fn is_host(state: &State, sid: Option<&str>) -> bool {
+    match (sid, state.host_sid.as_deref()) {
+        (Some(s), Some(h)) => !s.is_empty() && s == h,
+        _ => false,
     }
 }
 
-async fn health() -> Response {
-    Json(json!({ "ok": true })).into_response()
-}
-
-async fn state_handler(State(app): State<AppState>, Query(query): Query<RoomQuery>) -> Response {
-    let room = room_of(query.room, &app);
-    match app.store.snapshot(&room).await {
-        Ok(snapshot) => Json(json!({
-            "room": snapshot.room,
-            "seq": snapshot.seq(),
-            "state": snapshot.state,
-        }))
-        .into_response(),
-        Err(err) => store_error(err),
+fn is_token_active(st: &State) -> Result<(), &'static str> {
+    if st.token_revoked {
+        return Err("This invitation link has been revoked by the admin.");
     }
-}
-
-async fn events_handler(State(app): State<AppState>, Query(query): Query<RoomQuery>) -> Response {
-    let room = room_of(query.room, &app);
-    let since = query.since.unwrap_or(0);
-    match app.store.snapshot(&room).await {
-        Ok(snapshot) => events_response(&snapshot, since),
-        Err(err) => store_error(err),
+    if st.token_expires_at > 0 && now_ms() > st.token_expires_at {
+        return Err("This invitation link has expired.");
     }
-}
-
-fn events_response(snapshot: &Snapshot, since: u64) -> Response {
-    let events: Vec<&StoredEvent> = snapshot
-        .events
-        .iter()
-        .filter(|event| event.seq > since)
-        .collect();
-    Json(json!({
-        "room": snapshot.room,
-        "events": events,
-        "state": snapshot.state,
-    }))
-    .into_response()
-}
-
-async fn replay_handler(State(app): State<AppState>, Query(query): Query<RoomQuery>) -> Response {
-    let room = room_of(query.room, &app);
-    match app.store.replay_from_disk(&room) {
-        Ok(snapshot) => Json(json!({
-            "seq": snapshot.seq(),
-            "state": snapshot.state,
-            "verified": true,
-        }))
-        .into_response(),
-        Err(err) => store_error(err),
-    }
-}
-
-async fn stream_handler(State(app): State<AppState>, Query(query): Query<RoomQuery>) -> Response {
-    let room_name = room_of(query.room, &app);
-    let since = query.since.unwrap_or(0);
-    let room = match app.store.handle(&room_name) {
-        Ok(room) => room,
-        Err(err) => return store_error(err),
-    };
-
-    // Subscribe before snapshotting so nothing appended in between is lost;
-    // overlap is filtered by seq in `sse::live`.
-    let receiver = room.tx.subscribe();
-    let (stored, hello_seq) = {
-        let inner = room.inner.lock().await;
-        if let Some(reason) = &inner.broken {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("room {room_name} log is not a valid hash chain: {reason}"),
-            );
-        }
-        (
-            inner
-                .events
-                .iter()
-                .filter(|event| event.seq > since)
-                .cloned()
-                .collect::<Vec<_>>(),
-            inner.last_seq(),
-        )
-    };
-
-    crate::sse::room_stream(stored, hello_seq, receiver, since).into_response()
-}
-
-async fn command_handler(State(app): State<AppState>, body: Bytes) -> Response {
-    let value: Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, format!("malformed JSON: {err}")),
-    };
-    let Some(envelope) = value.as_object() else {
-        return json_error(StatusCode::BAD_REQUEST, "body must be a JSON object");
-    };
-
-    let room_name = match envelope.get("room") {
-        None | Some(Value::Null) => app.default_room.to_string(),
-        Some(Value::String(room)) => room.clone(),
-        Some(_) => return json_error(StatusCode::BAD_REQUEST, "room must be a string"),
-    };
-    let player_id = match envelope.get("player_id") {
-        Some(Value::String(id)) if !id.is_empty() => id.clone(),
-        _ => return json_error(StatusCode::BAD_REQUEST, "player_id is required"),
-    };
-    let Some(command) = envelope.get("command").cloned() else {
-        return json_error(StatusCode::BAD_REQUEST, "command is required");
-    };
-
-    let room = match app.store.command_handle(&room_name) {
-        Ok(room) => room,
-        Err(err) => return store_error(err),
-    };
-
-    // validate + append under the per-room lock: exactly one command wins a race.
-    let mut inner = room.inner.lock().await;
-    if let Some(reason) = &inner.broken {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("room {room_name} log is not a valid hash chain: {reason}"),
-        );
-    }
-
-    let command = match fill_randomness(&inner.state, &player_id, command) {
-        Ok(command) => command,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-    };
-
-    let payloads = match camelup_core::validate_for(&inner.state, &player_id, &command) {
-        Ok(payloads) => payloads,
-        Err(err) => return json_error(StatusCode::CONFLICT, err.to_string()),
-    };
-
-    let appended = match inner.append(&player_id, payloads, now_ms()) {
-        Ok(appended) => appended,
-        Err(err) => {
-            tracing::error!(room = %room_name, "append failed: {err}");
-            return store_error(err);
-        }
-    };
-    let state = inner.state.clone();
-    drop(inner);
-
-    room.broadcast(&appended);
-    tracing::info!(room = %room_name, actor = %player_id, events = appended.len(), "command applied");
-
-    Json(json!({ "events": appended, "state": state })).into_response()
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|delta| delta.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// Fill in every random field **before** `validate` runs, per `docs/API.md`.
-/// The client only ever sends `{"type":"start"}` / `{"type":"take_pyramid_ticket"}`.
-fn fill_randomness(state: &GameState, player_id: &str, command: Value) -> Result<Command, String> {
-    let Value::Object(mut object) = command else {
-        return Err("command must be a JSON object".to_string());
-    };
-    let kind = object
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "command.type is required".to_string())?
-        .to_string();
-
-    let mut rng = rand::rng();
-    match kind.as_str() {
-        "start" => {
-            let mut racing: BTreeMap<CamelColor, u8> = BTreeMap::new();
-            for color in CamelColor::ALL {
-                racing.insert(color, rng.random_range(1..=3u8));
-            }
-            let mut crazy: Vec<(CrazyColor, u8)> = Vec::with_capacity(2);
-            for _ in 0..2 {
-                let color = if rng.random_bool(0.5) {
-                    CrazyColor::White
-                } else {
-                    CrazyColor::Black
-                };
-                crazy.push((color, rng.random_range(1..=3u8)));
-            }
-            insert(&mut object, "racing_dice", to_json(&racing)?)?;
-            insert(&mut object, "crazy_dice", to_json(&crazy)?)?;
-        }
-        "take_pyramid_ticket" => {
-            let (die, value) = match state.dice_in_pyramid.as_slice() {
-                [] => {
-                    // Nothing to draw: hand `validate` a legal-shaped placeholder
-                    // so it can report the real phase error.
-                    (Die::Racing { color: CamelColor::Blue }, 1u8)
-                }
-                dice => (
-                    dice[rng.random_range(0..dice.len())],
-                    rng.random_range(1..=3u8),
-                ),
-            };
-            insert(&mut object, "die", to_json(&die)?)?;
-            insert(&mut object, "value", json!(value))?;
-        }
-        "join" => {
-            // The actor written to the log is the envelope's player_id; keep the
-            // command's copy in lockstep with it.
-            insert(&mut object, "player_id", json!(player_id))?;
-        }
-        _ => {}
-    }
-
-    serde_json::from_value(Value::Object(object)).map_err(|err| format!("invalid command: {err}"))
-}
-
-fn insert(object: &mut Map<String, Value>, key: &str, value: Value) -> Result<(), String> {
-    object.insert(key.to_string(), value);
     Ok(())
 }
 
-fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, String> {
-    serde_json::to_value(value).map_err(|err| format!("cannot encode command field: {err}"))
+fn open_seats(st: &State) -> Vec<usize> {
+    let mut out: Vec<usize> = st
+        .seats
+        .iter()
+        .filter(|r| r.kind == SeatKind::Human && r.sid.is_none())
+        .map(|r| r.seat)
+        .collect();
+    out.sort();
+    out
 }
 
-// -------------------------------------------------------------------- static
-
-async fn index(State(app): State<AppState>) -> Response {
-    serve_file(&app.dist_dir, "index.html").await
+fn next_free_seat(st: &State) -> usize {
+    let taken: HashSet<usize> = st.seats.iter().map(|r| r.seat).collect();
+    (0..).find(|i| !taken.contains(i)).unwrap_or(0)
 }
 
-async fn static_handler(State(app): State<AppState>, UrlPath(path): UrlPath<String>) -> Response {
-    let rel = if path.is_empty() {
-        "index.html".to_string()
+fn parse_body(body: axum::body::Bytes) -> Result<Value, Response> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON" })))
+}
+
+fn make_player_cookies(secret: &str, sid: &str, table_id: &str, secure: bool) -> Vec<String> {
+    let signed = sign_cookie(
+        secret,
+        &PlayerCookiePayload {
+            sid: sid.to_string(),
+            table_id: table_id.to_string(),
+            iat: now_ms(),
+        },
+    );
+    vec![format_set_cookie(
+        PLAYER_COOKIE,
+        &signed,
+        PLAYER_COOKIE_MAX_AGE_SEC,
+        secure,
+    )]
+}
+
+fn make_admin_cookies(secret: &str, pwf: String, secure: bool) -> Vec<String> {
+    let signed = sign_cookie(
+        secret,
+        &AdminCookiePayload {
+            admin: true,
+            pwf,
+            iat: now_ms(),
+        },
+    );
+    vec![format_set_cookie(
+        ADMIN_COOKIE,
+        &signed,
+        ADMIN_COOKIE_MAX_AGE_SEC,
+        secure,
+    )]
+}
+
+// ---------------------------------------------------------------------------
+// Route handlers
+// ---------------------------------------------------------------------------
+
+async fn health(AxumState(app): AxumState<Arc<AppState>>) -> Response {
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "tables": app.store.tables().len(),
+            "seq": Value::Null,
+        }),
+    )
+}
+
+async fn get_table(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    handle_table_query(app, headers, query, false).await
+}
+
+async fn poll_table(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    handle_table_query(app, headers, query, true).await
+}
+
+async fn handle_table_query(
+    app: Arc<AppState>,
+    headers: HeaderMap,
+    query: HashMap<String, String>,
+    is_poll: bool,
+) -> Response {
+    let raw_tok = sanitize_token(query.get("t").map(String::as_str).unwrap_or(""));
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers);
+
+    let table_id = if !raw_tok.is_empty() {
+        let Some((_, rec)) = app.store.resolve_token(&raw_tok) else {
+            return json_resp(
+                StatusCode::NOT_FOUND,
+                json!({ "exists": false, "valid": false, "error": "Invalid invitation link." }),
+            );
+        };
+        rec.table_id
+    } else if let Some(tid) = query.get("table").filter(|s| !s.is_empty() && admin.is_some()) {
+        tid.clone()
+    } else if let Some(ref s) = sess {
+        if !s.table_id.is_empty() {
+            s.table_id.clone()
+        } else {
+            let count = app.store.tables().len();
+            return if count == 0 {
+                json_resp(StatusCode::OK, json!({ "exists": false, "valid": false }))
+            } else {
+                json_resp(
+                    StatusCode::OK,
+                    json!({ "exists": true, "requiresToken": true, "gameCount": count }),
+                )
+            };
+        }
     } else {
-        path
+        let count = app.store.tables().len();
+        return if count == 0 {
+            json_resp(StatusCode::OK, json!({ "exists": false, "valid": false }))
+        } else {
+            json_resp(
+                StatusCode::OK,
+                json!({ "exists": true, "requiresToken": true, "gameCount": count }),
+            )
+        };
     };
-    serve_file(&app.dist_dir, &rel).await
+
+    let validate_loaded = || -> Result<LoadedTable, Response> {
+        let Some(d) = app.store.load(&table_id) else {
+            return Err(json_resp(
+                StatusCode::NOT_FOUND,
+                json!({ "exists": false, "valid": false, "error": "Table no longer exists." }),
+            ));
+        };
+        if let Err(reason) = is_token_active(&d.state) {
+            return Err(json_resp(
+                StatusCode::FORBIDDEN,
+                json!({
+                    "exists": true,
+                    "valid": false,
+                    "error": reason,
+                    "revoked": d.state.token_revoked,
+                    "expired": !d.state.token_revoked,
+                }),
+            ));
+        }
+        if !raw_tok.is_empty() {
+            if let Some(ref cur_tok) = d.state.share_token {
+                if cur_tok != &raw_tok {
+                    return Err(json_resp(
+                        StatusCode::FORBIDDEN,
+                        json!({
+                            "exists": true,
+                            "valid": false,
+                            "error": "This invitation link has been rotated. Ask the host for the new link."
+                        }),
+                    ));
+                }
+            }
+        }
+        Ok(d)
+    };
+
+    if is_poll {
+        let since: u64 = query
+            .get("since")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let deadline = now_ms() + POLL_HOLD_MS;
+        let notify = app.notifier(&table_id);
+        loop {
+            let notified = notify.notified();
+            let d = match validate_loaded() {
+                Ok(d) => d,
+                Err(resp) => return resp,
+            };
+            if d.seq != since || now_ms() >= deadline {
+                let mut info = app.public_table_info(&table_id, &d, sess.as_ref());
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("polled".to_string(), Value::Bool(true));
+                }
+                return json_resp(StatusCode::OK, info);
+            }
+            let rem = deadline.saturating_sub(now_ms()).max(50);
+            let _ = tokio::time::timeout(Duration::from_millis(rem), notified).await;
+        }
+    }
+
+    match validate_loaded() {
+        Ok(d) => json_resp(
+            StatusCode::OK,
+            app.public_table_info(&table_id, &d, sess.as_ref()),
+        ),
+        Err(resp) => resp,
+    }
 }
 
-/// Reject anything that could escape `dist`.
-fn safe_relative(rel: &str) -> Option<String> {
-    let rel = rel.trim_start_matches('/');
-    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
-        return None;
+async fn join_table(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut name = sanitize_name(body.get("name").and_then(Value::as_str).unwrap_or(""));
+    if name.is_empty() {
+        name = "Explorer".to_string();
     }
-    if rel
-        .split('/')
-        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-    {
-        return None;
+    let existing = app.player_session(&headers);
+    let sid = existing
+        .as_ref()
+        .map(|s| s.sid.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| random_hex(9));
+    let admin = app.admin_session(&headers).is_some();
+    let secure = is_secure(&headers);
+
+    let (target_tid, provided_tok) = app.resolve_target_table(&headers, &query, Some(&body));
+    let Some(table_id) = target_tid else {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Valid invitation link required (?t=CML-XXXX-XXXX)." }),
+        );
+    };
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let st = &d.state;
+
+    if let Err(reason) = is_token_active(st) {
+        if !admin {
+            return json_resp(StatusCode::FORBIDDEN, json!({ "error": reason }));
+        }
     }
-    Some(rel.to_string())
+    if st.revoked_sids.iter().any(|s| s == &sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Your access to this table was revoked." }),
+        );
+    }
+
+    let mine_count = st
+        .seats
+        .iter()
+        .filter(|r| r.sid.as_deref() == Some(sid.as_str()))
+        .count();
+    let invited = st.share_token.is_none()
+        || st.share_token.as_deref() == Some(provided_tok.as_str())
+        || admin;
+    if mine_count == 0 && !invited {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "This invitation link is not valid or has been rotated." }),
+        );
+    }
+
+    let cookies = make_player_cookies(&app.secret, &sid, &table_id, secure);
+
+    // Mid-race or finished: resume if seated, else spectate
+    if st.phase != Phase::Lobby {
+        app.touch(&table_id, &sid);
+        let mut view = app.view_for(&table_id, Some(&sid), admin).unwrap_or(json!({}));
+        if let Some(obj) = view.as_object_mut() {
+            if mine_count > 0 {
+                obj.insert("resumed".to_string(), Value::Bool(true));
+            } else {
+                obj.insert("spectating".to_string(), Value::Bool(true));
+            }
+        }
+        return json_with_cookies(StatusCode::OK, view, &cookies);
+    }
+
+    if body.get("spectate").and_then(Value::as_bool).unwrap_or(false) {
+        app.touch(&table_id, &sid);
+        let mut view = app.view_for(&table_id, Some(&sid), admin).unwrap_or(json!({}));
+        if let Some(obj) = view.as_object_mut() {
+            obj.insert("spectating".to_string(), Value::Bool(true));
+        }
+        return json_with_cookies(StatusCode::OK, view, &cookies);
+    }
+
+    let wanted = body.get("seat").and_then(|v| {
+        if v.is_null() || v.as_str() == Some("") {
+            None
+        } else {
+            v.as_u64()
+                .map(|n| n as usize)
+                .or_else(|| v.as_str().and_then(|s| s.parse::<usize>().ok()))
+        }
+    });
+    let add_local = body.get("addLocal").and_then(Value::as_bool).unwrap_or(false);
+
+    if wanted.is_none() && mine_count > 0 && !add_local {
+        app.touch(&table_id, &sid);
+        let mut view = app.view_for(&table_id, Some(&sid), admin).unwrap_or(json!({}));
+        if let Some(obj) = view.as_object_mut() {
+            obj.insert("resumed".to_string(), Value::Bool(true));
+        }
+        return json_with_cookies(StatusCode::OK, view, &cookies);
+    }
+
+    let open = open_seats(st);
+    if open.is_empty() {
+        app.touch(&table_id, &sid);
+        let mut view = app.view_for(&table_id, Some(&sid), admin).unwrap_or(json!({}));
+        if let Some(obj) = view.as_object_mut() {
+            obj.insert("spectating".to_string(), Value::Bool(true));
+        }
+        return json_with_cookies(StatusCode::OK, view, &cookies);
+    }
+
+    let chosen_seat = match wanted {
+        Some(w) => {
+            if !open.contains(&w) {
+                return json_resp(
+                    StatusCode::CONFLICT,
+                    json!({ "error": "That character is already taken — pick another." }),
+                );
+            }
+            w
+        }
+        None => open[0],
+    };
+
+    let pid = format!("p-{chosen_seat}-{}", random_hex(3));
+    if let Err(e) = app.append(
+        &table_id,
+        GameEvent::new(
+            "PLAYER_JOINED",
+            json!({ "seat": chosen_seat, "sid": sid, "pid": pid, "name": name }),
+        ),
+        &sid,
+    ) {
+        return json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }));
+    }
+    app.touch(&table_id, &sid);
+    let mut view = app.view_for(&table_id, Some(&sid), admin).unwrap_or(json!({}));
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("joined".to_string(), Value::Bool(true));
+    }
+    json_with_cookies(StatusCode::OK, view, &cookies)
 }
 
-fn content_type(rel: &str) -> &'static str {
-    match rel.rsplit('.').next().unwrap_or_default() {
+async fn lobby_add_seat(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    if !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Only the host can change the table." }),
+        );
+    }
+    if d.state.phase != Phase::Lobby {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "The race is already running." }),
+        );
+    }
+    if d.state.seats.len() >= SEAT_COUNT_MAX {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": format!("Maximum {SEAT_COUNT_MAX} seats.") }),
+        );
+    }
+    let kind = if body.get("kind").and_then(Value::as_str) == Some("ai") {
+        "ai"
+    } else {
+        "human"
+    };
+    let seat = next_free_seat(&d.state);
+    let name = if kind == "ai" {
+        let used: HashSet<&str> = d
+            .state
+            .seats
+            .iter()
+            .filter(|r| r.kind == SeatKind::Ai)
+            .map(|r| r.name.as_str())
+            .collect();
+        AI_NAMES
+            .iter()
+            .find(|&&n| !used.contains(n))
+            .map(|&n| n.to_string())
+            .unwrap_or_else(|| format!("Computer {}", seat + 1))
+    } else {
+        String::new()
+    };
+    let _ = app.append(
+        &table_id,
+        GameEvent::new("SEAT_ADDED", json!({ "seat": seat, "kind": kind, "name": name })),
+        sid.unwrap_or("admin"),
+    );
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
+async fn lobby_remove_seat(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    if !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Only the host can change the table." }),
+        );
+    }
+    if d.state.phase != Phase::Lobby {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "The race is already running." }),
+        );
+    }
+    let seat = body.get("seat").and_then(Value::as_u64).unwrap_or(usize::MAX as u64) as usize;
+    let Some(row) = d.state.seats.iter().find(|s| s.seat == seat) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "No such seat." }));
+    };
+    if row.sid.is_some() {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "That seat has a player in it — revoke instead." }),
+        );
+    }
+    let _ = app.append(
+        &table_id,
+        GameEvent::new("SEAT_REMOVED", json!({ "seat": seat })),
+        sid.unwrap_or("admin"),
+    );
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
+async fn lobby_rotate_token(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    if !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Only the host can issue a new link." }),
+        );
+    }
+    let share_token = new_share_token();
+    let token_expires_at = match body.get("ttlHours").and_then(Value::as_f64) {
+        None => d.state.token_expires_at,
+        Some(h) if h > 0.0 => now_ms() + (h * 3600.0 * 1000.0) as u64,
+        Some(_) => 0,
+    };
+    app.store.mark_table_tokens_revoked(&table_id, Some(&share_token));
+    let _ = app.append(
+        &table_id,
+        GameEvent::new(
+            "TOKEN_ROTATED",
+            json!({ "shareToken": share_token, "tokenExpiresAt": token_expires_at }),
+        ),
+        sid.unwrap_or("admin"),
+    );
+    let _ = app.store.audit(
+        "TOKEN_ROTATED",
+        json!({ "tableId": table_id, "label": d.state.label, "expiresAt": token_expires_at }),
+    );
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
+async fn lobby_revoke_token(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    if !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Only the host or admin can revoke the link." }),
+        );
+    }
+    app.store.mark_table_tokens_revoked(&table_id, None);
+    let _ = app.append(
+        &table_id,
+        GameEvent::new("TOKEN_REVOKED", json!({})),
+        sid.unwrap_or("admin"),
+    );
+    let _ = app
+        .store
+        .audit("TOKEN_REVOKED", json!({ "tableId": table_id, "label": d.state.label }));
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
+async fn lobby_set_timer(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    if !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Only the host can change the timer." }),
+        );
+    }
+    if d.state.phase != Phase::Lobby {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "Set the timer before the race starts." }),
+        );
+    }
+    let seconds = body
+        .get("seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(600);
+    let _ = app.append(
+        &table_id,
+        GameEvent::new("TURN_TIMER_SET", json!({ "seconds": seconds })),
+        sid.unwrap_or("admin"),
+    );
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
+async fn lobby_rename(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    if sess.is_none() && !admin {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    }
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let seat = body.get("seat").and_then(Value::as_u64).unwrap_or(usize::MAX as u64) as usize;
+    let name = sanitize_name(body.get("name").and_then(Value::as_str).unwrap_or(""));
+    if name.is_empty() {
+        return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "Enter a name." }));
+    }
+    let Some(row) = d
+        .state
+        .seats
+        .iter()
+        .find(|s| s.seat == seat && s.kind == SeatKind::Human)
+    else {
+        return json_resp(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "Human seat not found." }),
+        );
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    let owns = sid.is_some() && row.sid.as_deref() == sid;
+    if !owns && !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "You can only rename your own character." }),
+        );
+    }
+    let _ = app.append(
+        &table_id,
+        GameEvent::new("PLAYER_RENAMED", json!({ "seat": seat, "name": name })),
+        sid.unwrap_or("admin"),
+    );
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
+async fn lobby_revoke_player(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    if !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Only the host can revoke access." }),
+        );
+    }
+    let seat = body.get("seat").and_then(Value::as_u64).unwrap_or(usize::MAX as u64) as usize;
+    let Some(row) = d
+        .state
+        .seats
+        .iter()
+        .find(|s| s.seat == seat && s.sid.is_some())
+    else {
+        return json_resp(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "No player in that seat." }),
+        );
+    };
+    if !admin && row.sid.as_deref() == sid {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "You cannot revoke your own seat." }),
+        );
+    }
+    let target_sid = row.sid.clone().unwrap_or_default();
+    let _ = app.append(
+        &table_id,
+        GameEvent::new("PLAYER_REVOKED", json!({ "sid": target_sid, "seat": seat })),
+        sid.unwrap_or("admin"),
+    );
+    let _ = app.store.audit(
+        "PLAYER_REVOKED",
+        json!({ "tableId": table_id, "seat": seat, "name": if row.name.is_empty() { Value::Null } else { Value::String(row.name.clone()) } }),
+    );
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
+async fn heartbeat(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = serde_json::from_slice::<Value>(&raw_body).unwrap_or(json!({}));
+    if let Some(sess) = app.player_session(&headers) {
+        let tid = body
+            .get("tableId")
+            .and_then(Value::as_str)
+            .unwrap_or(&sess.table_id);
+        if !tid.is_empty() {
+            app.touch(tid, &sess.sid);
+        }
+    }
+    json_resp(StatusCode::OK, json!({ "ok": true, "now": now_ms() }))
+}
+
+async fn get_state(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let (target_tid, _) = app.resolve_target_table(&headers, &query, None);
+    let Some(table_id) = target_tid else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    if let Some(ref s) = sess {
+        if !admin && app.is_revoked_session(s, Some(&table_id)) {
+            return json_resp(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "Your access to this table was revoked." }),
+            );
+        }
+        app.touch(&table_id, &s.sid);
+    }
+    app.advance_presence(&table_id);
+    app.advance_clock(&table_id);
+    app.advance_bots(&table_id);
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    if !admin && sid.is_none() {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Not seated at this table." }),
+        );
+    }
+    match app.view_for(&table_id, sid, admin) {
+        Some(v) => json_resp(StatusCode::OK, v),
+        None => json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." })),
+    }
+}
+
+async fn poll_state(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let (target_tid, _) = app.resolve_target_table(&headers, &query, None);
+    let Some(table_id) = target_tid else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    if sess.is_none() && !admin {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    }
+    if let Some(ref s) = sess {
+        if !admin && app.is_revoked_session(s, Some(&table_id)) {
+            return json_resp(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "Your access to this table was revoked." }),
+            );
+        }
+    }
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    let since: u64 = query
+        .get("since")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let deadline = now_ms() + POLL_HOLD_MS;
+    let notify = app.notifier(&table_id);
+
+    loop {
+        let notified = notify.notified();
+        if let Some(s) = sid {
+            app.touch(&table_id, s);
+        }
+        app.advance_presence(&table_id);
+        app.advance_clock(&table_id);
+        app.advance_bots(&table_id);
+        let Some(d) = app.store.load(&table_id) else {
+            return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+        };
+        if d.seq != since || now_ms() >= deadline {
+            let mut view = app.view_for(&table_id, sid, admin).unwrap_or(json!({}));
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("polled".to_string(), Value::Bool(true));
+            }
+            return json_resp(StatusCode::OK, view);
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(POLL_TICK_MS), notified).await;
+    }
+}
+
+async fn stream_events(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let (target_tid, _) = app.resolve_target_table(&headers, &query, None);
+    let Some(table_id) = target_tid else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    if sess.is_none() && !admin {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    }
+    if let Some(ref s) = sess {
+        if !admin && app.is_revoked_session(s, Some(&table_id)) {
+            return json_resp(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "Your access to this table was revoked." }),
+            );
+        }
+    }
+    let since: u64 = query
+        .get("since")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let rx = app.broadcaster(&table_id).subscribe();
+    let initial = app.store.read_events(&table_id, since, None);
+    let head_seq = app.store.load(&table_id).map(|t| t.seq).unwrap_or(0);
+
+    let stream = futures::stream::unfold(
+        (Some(head_seq), initial.into_iter(), since, rx),
+        |(mut hello, mut backlog, mut last_seq, mut rx)| async move {
+            if let Some(seq) = hello.take() {
+                let ev = SseEvent::default()
+                    .event("hello")
+                    .data(json!({ "seq": seq }).to_string());
+                return Some((Ok::<SseEvent, Infallible>(ev), (None, backlog, last_seq, rx)));
+            }
+            if let Some(rec) = backlog.next() {
+                last_seq = last_seq.max(rec.seq);
+                let data = serde_json::to_string(&rec).unwrap_or_default();
+                let ev = SseEvent::default()
+                    .event("event")
+                    .id(rec.seq.to_string())
+                    .data(data);
+                return Some((Ok::<SseEvent, Infallible>(ev), (None, backlog, last_seq, rx)));
+            }
+            loop {
+                match rx.recv().await {
+                    Ok(rec) => {
+                        if rec.seq <= last_seq {
+                            continue;
+                        }
+                        last_seq = rec.seq;
+                        let data = serde_json::to_string(&rec).unwrap_or_default();
+                        let ev = SseEvent::default()
+                            .event("event")
+                            .id(rec.seq.to_string())
+                            .data(data);
+                        return Some((Ok::<SseEvent, Infallible>(ev), (None, backlog, last_seq, rx)));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+        .into_response()
+}
+
+async fn start_game(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    if let Some(ref s) = sess {
+        if !admin && app.is_revoked_session(s, Some(&table_id)) {
+            return json_resp(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "Your access to this table was revoked." }),
+            );
+        }
+    }
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    if !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Only the host can start the race." }),
+        );
+    }
+    if let Err(reason) = is_token_active(&d.state) {
+        if !admin {
+            return json_resp(StatusCode::FORBIDDEN, json!({ "error": reason }));
+        }
+    }
+    if d.state.phase != Phase::Lobby {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "The race is already running." }),
+        );
+    }
+    if let Err(err) = app.start_round(&table_id) {
+        return json_resp(StatusCode::CONFLICT, json!({ "error": err }));
+    }
+    app.post_process(&table_id);
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
+async fn submit_action(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(sess) = app.player_session(&headers) else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    let admin = app.admin_session(&headers).is_some();
+    let table_id = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .unwrap_or(&sess.table_id)
+        .to_string();
+    if table_id.is_empty() {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    }
+    app.touch(&table_id, &sess.sid);
+    if !admin && app.is_revoked_session(&sess, Some(&table_id)) {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Your access to this table was revoked." }),
+        );
+    }
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    if let Some(exp) = body.get("expectedSeq").and_then(Value::as_u64) {
+        if exp != d.seq {
+            return json_resp(
+                StatusCode::CONFLICT,
+                json!({ "error": "The table moved on — refreshing.", "seq": d.seq }),
+            );
+        }
+    }
+    let Some(cur) = current_player(&d.state) else {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "There is no turn to take." }),
+        );
+    };
+    if cur.is_ai {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "The computer is playing. Wait for your seat." }),
+        );
+    }
+    if cur.sid != sess.sid {
+        return json_resp(StatusCode::CONFLICT, json!({ "error": "It is not your turn." }));
+    }
+    let action_val = body.get("action").unwrap_or(&body);
+    let Ok(action) = serde_json::from_value::<Action>(action_val.clone()) else {
+        return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "Malformed action." }));
+    };
+    match app.do_action(&table_id, &cur.id, &action) {
+        Ok(_) => json_resp(
+            StatusCode::OK,
+            app.view_for(&table_id, Some(&sess.sid), admin)
+                .unwrap_or(json!({})),
+        ),
+        Err((status, err)) => json_resp(status, json!({ "error": err, "seq": d.seq })),
+    }
+}
+
+async fn reset_round(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    if let Some(ref s) = sess {
+        if !admin && app.is_revoked_session(s, Some(&table_id)) {
+            return json_resp(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "Your access to this table was revoked." }),
+            );
+        }
+    }
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    if !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Only the host can reopen the table." }),
+        );
+    }
+    if let Err(reason) = is_token_active(&d.state) {
+        if !admin {
+            return json_resp(StatusCode::FORBIDDEN, json!({ "error": reason }));
+        }
+    }
+    if d.state.phase != Phase::Finished {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "The race is still running." }),
+        );
+    }
+    let _ = app.append(
+        &table_id,
+        GameEvent::new("ROUND_RESET", json!({})),
+        sid.unwrap_or("admin"),
+    );
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
+async fn get_game_events(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(sess) = app.player_session(&headers) else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    let since: u64 = query
+        .get("since")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let events = app.store.read_events(&sess.table_id, since, None);
+    json_resp(
+        StatusCode::OK,
+        json!({ "tableId": sess.table_id, "events": events }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Admin routes
+// ---------------------------------------------------------------------------
+
+async fn admin_status(AxumState(app): AxumState<Arc<AppState>>, headers: HeaderMap) -> Response {
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "configured": is_configured(&app.password_file),
+            "loggedIn": app.admin_session(&headers).is_some(),
+            "minLength": MIN_PASSWORD_LENGTH,
+        }),
+    )
+}
+
+async fn admin_setup(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    if is_configured(&app.password_file) {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "An admin password is already set." }),
+        );
+    }
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    if let Err(err) = set_password(&app.password_file, password) {
+        return json_resp(StatusCode::BAD_REQUEST, json!({ "error": err.to_string() }));
+    }
+    let pwf = password_fingerprint(&app.password_file);
+    let _ = app
+        .store
+        .audit("ADMIN_PASSWORD_SET", json!({ "fingerprint": pwf }));
+    let cookies = make_admin_cookies(&app.secret, pwf, is_secure(&headers));
+    json_with_cookies(StatusCode::OK, json!({ "ok": true, "created": true }), &cookies)
+}
+
+async fn admin_login(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let ip = client_ip(&headers);
+    if app.login_limiter.is_limited(&ip) {
+        return json_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "error": "Too many attempts. Try again in a few minutes." }),
+        );
+    }
+    if !is_configured(&app.password_file) {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "Set the admin password first." }),
+        );
+    }
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    if !check_password(&app.password_file, password) {
+        app.login_limiter.record_failure(&ip);
+        return json_resp(StatusCode::FORBIDDEN, json!({ "error": "Wrong password." }));
+    }
+    app.login_limiter.clear(&ip);
+    let pwf = password_fingerprint(&app.password_file);
+    let cookies = make_admin_cookies(&app.secret, pwf, is_secure(&headers));
+    json_with_cookies(StatusCode::OK, json!({ "ok": true }), &cookies)
+}
+
+async fn admin_change_password(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    if app.admin_session(&headers).is_none() {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Admin login required." }),
+        );
+    }
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let current = body.get("current").and_then(Value::as_str).unwrap_or("");
+    if !check_password(&app.password_file, current) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Current password is wrong." }),
+        );
+    }
+    let next_pw = body.get("password").and_then(Value::as_str).unwrap_or("");
+    if let Err(err) = set_password(&app.password_file, next_pw) {
+        return json_resp(StatusCode::BAD_REQUEST, json!({ "error": err.to_string() }));
+    }
+    let pwf = password_fingerprint(&app.password_file);
+    let _ = app
+        .store
+        .audit("ADMIN_PASSWORD_CHANGED", json!({ "fingerprint": pwf }));
+    app.store.prune_redundant_important();
+    let cookies = make_admin_cookies(&app.secret, pwf, is_secure(&headers));
+    json_with_cookies(StatusCode::OK, json!({ "ok": true }), &cookies)
+}
+
+async fn admin_logout(headers: HeaderMap) -> Response {
+    let secure = is_secure(&headers);
+    let cookies = vec![
+        format_set_cookie(ADMIN_COOKIE, "", 0, secure),
+        format_set_cookie(LEGACY_ADMIN_COOKIE, "", 0, secure),
+    ];
+    json_with_cookies(StatusCode::OK, json!({ "ok": true }), &cookies)
+}
+
+async fn admin_list_games(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if app.admin_session(&headers).is_none() {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Admin login required." }),
+        );
+    }
+    let mut rows: Vec<(u64, Value)> = app
+        .store
+        .tables()
+        .into_values()
+        .map(|row| {
+            let d = app.store.load(&row.table_id);
+            let st = d.as_ref().map(|t| &t.state);
+            let idx = app.store.read_index(&row.table_id);
+            let obj = json!({
+                "tableId": row.table_id,
+                "label": st.map(|s| s.label.as_str()).filter(|s| !s.is_empty()).unwrap_or(&row.label),
+                "shareToken": st.and_then(|s| s.share_token.as_ref()).or(row.share_token.as_ref()),
+                "tokenExpiresAt": st.map(|s| s.token_expires_at).unwrap_or(row.token_expires_at),
+                "tokenRevoked": st.map(|s| s.token_revoked).unwrap_or(row.token_revoked),
+                "tokenActive": st.map(|s| is_token_active(s).is_ok()).unwrap_or(false),
+                "phase": st.map(|s| s.phase).unwrap_or(row.phase),
+                "round": st.map(|s| s.round).unwrap_or(row.round),
+                "seq": d.as_ref().map(|t| t.seq).unwrap_or(row.seq),
+                "seatCount": st.map(|s| s.seat_count).unwrap_or(row.seat_count),
+                "aiCount": st.map(|s| s.ai_count).unwrap_or(row.ai_count),
+                "turnTimeoutSec": st.map(|s| s.turn_timeout_sec).unwrap_or(row.turn_timeout_sec),
+                "checkpoints": idx.map(|i| i.checkpoints.len()).unwrap_or(0),
+                "seats": st.map(|s| s.seats.iter().map(|r| json!({"seat": r.seat, "kind": r.kind, "name": r.name})).collect::<Vec<_>>()).unwrap_or_default(),
+                "updatedAt": row.updated_at,
+            });
+            (row.updated_at, obj)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    let games: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
+    json_resp(StatusCode::OK, json!({ "games": games }))
+}
+
+async fn admin_create_game(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    if app.admin_session(&headers).is_none() {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Admin login required." }),
+        );
+    }
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut label = sanitize_label(body.get("label").and_then(Value::as_str).unwrap_or(""));
+    if label.is_empty() {
+        label = format!("Table {}", (now_ms() / 1000) % 10000);
+    }
+    let host_name = sanitize_name(body.get("name").and_then(Value::as_str).unwrap_or(""));
+    let seat_count = (body.get("seats").and_then(Value::as_u64).unwrap_or(4) as usize)
+        .clamp(SEAT_COUNT_MIN, SEAT_COUNT_MAX);
+    let robot_count = (body.get("robots").and_then(Value::as_u64).unwrap_or(0) as usize)
+        .min(seat_count - 1);
+    let turn_timeout_sec = body
+        .get("turnTimeoutSec")
+        .and_then(Value::as_u64)
+        .unwrap_or(60)
+        .min(600) as u32;
+    let ttl_hours = body.get("ttlHours").and_then(Value::as_f64).unwrap_or(24.0);
+    let token_expires_at = if ttl_hours > 0.0 {
+        now_ms() + (ttl_hours * 3600.0 * 1000.0) as u64
+    } else {
+        0
+    };
+
+    let share_token = new_share_token();
+    let table_id = match app.store.create_table(
+        None,
+        label.clone(),
+        Some(share_token.clone()),
+        token_expires_at,
+        turn_timeout_sec,
+    ) {
+        Ok(id) => id,
+        Err(e) => {
+            return json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": e.to_string() }),
+            )
+        }
+    };
+    let _ = app.store.audit(
+        "GAME_CREATED",
+        json!({
+            "tableId": table_id,
+            "label": label,
+            "seats": seat_count,
+            "robots": robot_count,
+            "expiresAt": token_expires_at,
+        }),
+    );
+
+    let existing = app.player_session(&headers);
+    let sid = existing
+        .as_ref()
+        .map(|s| s.sid.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| random_hex(9));
+    let join_as_host = body
+        .get("joinAsHost")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+        && !host_name.is_empty();
+
+    let mut seat_start = 0usize;
+    if join_as_host {
+        let _ = app.append(
+            &table_id,
+            GameEvent::new(
+                "PLAYER_JOINED",
+                json!({
+                    "seat": 0,
+                    "sid": sid,
+                    "pid": format!("p-0-{}", random_hex(3)),
+                    "name": host_name,
+                }),
+            ),
+            &sid,
+        );
+        seat_start = 1;
+    }
+
+    let human_target = seat_count - robot_count;
+    for seat in seat_start..seat_count {
+        let is_bot = seat >= human_target;
+        let ai_name = if is_bot {
+            AI_NAMES[(seat - human_target) % AI_NAMES.len()]
+        } else {
+            ""
+        };
+        let _ = app.append(
+            &table_id,
+            GameEvent::new(
+                "SEAT_ADDED",
+                json!({
+                    "seat": seat,
+                    "kind": if is_bot { "ai" } else { "human" },
+                    "name": ai_name,
+                }),
+            ),
+            "admin",
+        );
+    }
+
+    let cookies = if join_as_host {
+        app.touch(&table_id, &sid);
+        make_player_cookies(&app.secret, &sid, &table_id, is_secure(&headers))
+    } else {
+        Vec::new()
+    };
+
+    let view = app.view_for(&table_id, if join_as_host { Some(&sid) } else { None }, true);
+    json_with_cookies(
+        StatusCode::OK,
+        json!({
+            "created": true,
+            "tableId": table_id,
+            "shareToken": share_token,
+            "tokenExpiresAt": token_expires_at,
+            "view": view,
+        }),
+        &cookies,
+    )
+}
+
+async fn admin_delete_game(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    if app.admin_session(&headers).is_none() {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Admin login required." }),
+        );
+    }
+    let body = serde_json::from_slice::<Value>(&raw_body).unwrap_or(json!({}));
+    let table_id = query
+        .get("table")
+        .cloned()
+        .or_else(|| body.get("tableId").and_then(Value::as_str).map(ToOwned::to_owned))
+        .or_else(|| app.store.tables().keys().next().cloned());
+    let Some(table_id) = table_id else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "No game found." }));
+    };
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Game not found." }));
+    };
+    app.store.remove_table(&table_id);
+    let _ = app
+        .store
+        .audit("GAME_DELETED", json!({ "tableId": table_id, "label": d.state.label }));
+    json_resp(StatusCode::OK, json!({ "ok": true, "tableId": table_id }))
+}
+
+async fn admin_replay(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if app.admin_session(&headers).is_none() {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Admin only." }));
+    }
+    let table_id = query
+        .get("table")
+        .cloned()
+        .or_else(|| app.player_session(&headers).map(|s| s.table_id))
+        .or_else(|| app.store.tables().keys().next().cloned());
+    let Some(table_id) = table_id else {
+        return json_resp(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "No game to replay." }),
+        );
+    };
+    let upto = query
+        .get("seq")
+        .filter(|s| !s.is_empty() && s.as_str() != "last")
+        .and_then(|s| s.parse::<u64>().ok());
+    match app.store.replay_to(&table_id, upto) {
+        Some(res) => json_resp(StatusCode::OK, serde_json::to_value(res).unwrap_or(json!({}))),
+        None => json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." })),
+    }
+}
+
+async fn admin_important_events(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if app.admin_session(&headers).is_none() {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Admin only." }));
+    }
+    json_resp(
+        StatusCode::OK,
+        json!({ "events": app.store.read_important_events() }),
+    )
+}
+
+async fn admin_events(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if app.admin_session(&headers).is_none() {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Admin login required." }),
+        );
+    }
+    let Some(table_id) = query.get("table").filter(|s| !s.is_empty()) else {
+        return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "table required" }));
+    };
+    let since: u64 = query
+        .get("since")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let events = app.store.read_events(table_id, since, None);
+    json_resp(StatusCode::OK, json!({ "tableId": table_id, "events": events }))
+}
+
+// ---------------------------------------------------------------------------
+// Static file serving + favicon
+// ---------------------------------------------------------------------------
+
+async fn serve_favicon() -> Response {
+    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1b140d"/><path d="M12 46 L32 14 L52 46 Z" fill="#d99b38"/><path d="M32 14 L52 46 L32 46 Z" fill="#a86e1e"/><circle cx="32" cy="14" r="3" fill="#fde68a"/></svg>"##;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "image/svg+xml")
+        .header(CACHE_CONTROL, "public, max-age=86400")
+        .body(Body::from(SVG))
+        .unwrap()
+}
+
+async fn serve_index(AxumState(app): AxumState<Arc<AppState>>) -> Response {
+    serve_dist_file(&app.dist_dir, "index.html").await
+}
+
+async fn serve_static(
+    AxumState(app): AxumState<Arc<AppState>>,
+    Path(rel): Path<String>,
+) -> Response {
+    let trimmed = rel.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return serve_dist_file(&app.dist_dir, "index.html").await;
+    }
+    serve_dist_file(&app.dist_dir, trimmed).await
+}
+
+async fn serve_dist_file(dist_dir: &std::path::Path, rel: &str) -> Response {
+    let rel_path = std::path::Path::new(rel);
+    for c in rel_path.components() {
+        if !matches!(c, Component::Normal(_)) {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Body::from("bad path"))
+                .unwrap();
+        }
+    }
+    let full = dist_dir.join(rel_path);
+    let Ok(bytes) = tokio::fs::read(&full).await else {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Body::from("not found"))
+            .unwrap();
+    };
+    let ext = full
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
-        "wasm" => "application/wasm",
         "css" => "text/css; charset=utf-8",
-        "json" | "map" => "application/json",
-        "svg" => "image/svg+xml",
+        "wasm" => "application/wasm",
         "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
         "ico" => "image/x-icon",
-        "ttf" => "font/ttf",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "txt" => "text/plain; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
         _ => "application/octet-stream",
-    }
-}
-
-/// `index.html` must never be cached; content-hashed assets (and the assets/
-/// bundle) are safe to cache forever; everything else revalidates.
-fn cache_control(rel: &str) -> &'static str {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    if name == "index.html" {
-        return "no-store";
-    }
-    if rel.starts_with("assets/") || is_hashed(name) {
-        return "public, max-age=31536000, immutable";
-    }
-    "no-cache"
-}
-
-fn is_hashed(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
-    let Some((_, suffix)) = stem.rsplit_once('-') else {
-        return false;
     };
-    suffix.len() >= 8 && suffix.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-async fn serve_file(dist: &Path, rel: &str) -> Response {
-    let Some(rel) = safe_relative(rel) else {
-        return json_error(StatusCode::NOT_FOUND, "not found");
+    let cache = if ext == "html" {
+        "no-store"
+    } else {
+        "public, max-age=60"
     };
-    let Ok(dist_root) = tokio::fs::canonicalize(dist).await else {
-        return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "static bundle not built (no dist directory)",
-        );
-    };
-    let Ok(resolved) = tokio::fs::canonicalize(dist.join(&rel)).await else {
-        return json_error(StatusCode::NOT_FOUND, "not found");
-    };
-    if !resolved.starts_with(&dist_root) {
-        return json_error(StatusCode::NOT_FOUND, "not found");
-    }
-    match tokio::fs::metadata(&resolved).await {
-        Ok(meta) if meta.is_file() => {}
-        _ => return json_error(StatusCode::NOT_FOUND, "not found"),
-    }
-    let body = match tokio::fs::read(&resolved).await {
-        Ok(body) => body,
-        Err(err) => {
-            tracing::error!(path = %resolved.display(), "read failed: {err}");
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "read failed");
-        }
-    };
-
-    let length = body.len();
-    let mut response = Response::new(Body::from(body));
-    let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&rel)));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control(&rel)));
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, value);
-    }
-    response
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn empty_state() -> GameState {
-        GameState::new("camelup")
-    }
-
-    #[test]
-    fn start_rolls_are_filled_server_side() {
-        let command = fill_randomness(&empty_state(), "p1", json!({ "type": "start" }))
-            .expect("filled start");
-        match command {
-            Command::Start {
-                racing_dice,
-                crazy_dice,
-            } => {
-                assert_eq!(racing_dice.len(), CamelColor::ALL.len());
-                for color in CamelColor::ALL {
-                    let value = racing_dice[&color];
-                    assert!((1..=3).contains(&value), "racing die out of range: {value}");
-                }
-                assert_eq!(crazy_dice.len(), 2);
-                for (_, value) in &crazy_dice {
-                    assert!((1..=3).contains(value), "grey die out of range: {value}");
-                }
-            }
-            other => panic!("expected start, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn start_ignores_client_supplied_rolls() {
-        let spoofed = json!({
-            "type": "start",
-            "racing_dice": { "blue": 3, "green": 3, "purple": 3, "red": 3, "yellow": 3 },
-            "crazy_dice": [["black", 3], ["white", 3]]
-        });
-        // Never panics on the spoofed shape: the server overwrites both fields.
-        let command = fill_randomness(&empty_state(), "p1", spoofed).expect("filled start");
-        assert!(matches!(command, Command::Start { .. }));
-    }
-
-    #[test]
-    fn pyramid_ticket_draws_from_the_pyramid() {
-        let mut state = empty_state();
-        state.dice_in_pyramid = vec![
-            Die::Racing {
-                color: CamelColor::Red,
-            },
-            Die::Grey {
-                color: CrazyColor::Black,
-            },
-        ];
-        for _ in 0..64 {
-            match fill_randomness(&state, "p1", json!({ "type": "take_pyramid_ticket" })).expect("filled")
-            {
-                Command::TakePyramidTicket { die, value } => {
-                    assert!(state.dice_in_pyramid.contains(&die), "drew {die:?} not in pyramid");
-                    assert!((1..=3).contains(&value));
-                }
-                other => panic!("expected pyramid ticket, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn pyramid_ticket_with_empty_pyramid_still_parses() {
-        let command = fill_randomness(&empty_state(), "p1", json!({ "type": "take_pyramid_ticket" }))
-            .expect("placeholder");
-        assert!(matches!(command, Command::TakePyramidTicket { .. }));
-    }
-
-    #[test]
-    fn join_player_id_is_taken_from_the_envelope() {
-        let command = fill_randomness(&empty_state(), "p-envelope", json!({ "type": "join", "name": "Ada" }))
-            .expect("filled join");
-        match command {
-            Command::Join { player_id, name } => {
-                assert_eq!(player_id, "p-envelope");
-                assert_eq!(name, "Ada");
-            }
-            other => panic!("expected join, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn missing_type_is_rejected() {
-        assert!(fill_randomness(&empty_state(), "p1", json!({ "player_id": "p1" })).is_err());
-        assert!(fill_randomness(&empty_state(), "p1", json!("nope")).is_err());
-    }
-
-    fn cookie_headers(raw: &[&str]) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        for value in raw {
-            headers.append(header::COOKIE, HeaderValue::from_str(value).expect("cookie header"));
-        }
-        headers
-    }
-
-    #[test]
-    fn a_shadowing_stale_cookie_does_not_mask_the_live_one() {
-        let token = Token::parse("live-token-0123456789abcdef").expect("token");
-        // Most specific `Path` first, exactly as a browser orders the pair.
-        let headers = cookie_headers(&[
-            "camelup_token=stale-token-0123456789abcde; camelup_token=live-token-0123456789abcdef",
-        ]);
-        let candidates = cookie_tokens(&headers);
-        assert_eq!(candidates.len(), 2, "both candidates must survive parsing");
-        assert_eq!(
-            authorized_candidate(&token, &candidates).map(String::as_str),
-            Some("live-token-0123456789abcdef")
-        );
-
-        // Spread across two `Cookie` headers (HTTP/2 clients) alike.
-        let headers = cookie_headers(&[
-            "camelup_token=stale-token-0123456789abcde",
-            "camelup_token=live-token-0123456789abcdef",
-        ]);
-        assert_eq!(
-            authorized_candidate(&token, &cookie_tokens(&headers)).map(String::as_str),
-            Some("live-token-0123456789abcdef")
-        );
-
-        // The live value in front keeps working, alone or alongside a stale one.
-        let headers = cookie_headers(&[
-            "camelup_token=live-token-0123456789abcdef; camelup_token=stale",
-        ]);
-        assert_eq!(
-            authorized_candidate(&token, &cookie_tokens(&headers)).map(String::as_str),
-            Some("live-token-0123456789abcdef")
-        );
-    }
-
-    #[test]
-    fn no_valid_candidate_returns_none() {
-        let token = Token::parse("live-token-0123456789abcdef").expect("token");
-
-        let headers = cookie_headers(&[
-            "camelup_token=stale-token-0123456789abcde",
-            "camelup_token=other-token-0123456789abcde",
-        ]);
-        assert_eq!(
-            cookie_tokens(&headers),
-            vec![
-                "stale-token-0123456789abcde".to_string(),
-                "other-token-0123456789abcde".to_string()
-            ]
-        );
-        assert_eq!(authorized_candidate(&token, &cookie_tokens(&headers)), None);
-
-        // No cookies at all.
-        assert_eq!(authorized_candidate(&token, &[]), None);
-        assert!(cookie_tokens(&HeaderMap::new()).is_empty());
-
-        // Empty values are not candidates, and unrelated names are ignored.
-        let headers = cookie_headers(&["camelup_token=; other=live-token-0123456789abcdef"]);
-        assert!(cookie_tokens(&headers).is_empty());
-        assert_eq!(authorized_candidate(&token, &cookie_tokens(&headers)), None);
-    }
-
-    #[test]
-    fn token_param_is_stripped_only_when_present() {
-        assert_eq!(strip_token_param("token=abc"), Some(String::new()));
-        assert_eq!(
-            strip_token_param("room=x&token=abc&since=3"),
-            Some("room=x&since=3".to_string())
-        );
-        assert_eq!(strip_token_param("room=x"), None);
-        assert_eq!(strip_token_param(""), None);
-        assert_eq!(strip_token_param("notoken=1"), None);
-    }
-
-    #[test]
-    fn static_paths_cannot_escape_dist() {
-        assert_eq!(safe_relative("camelup.js"), Some("camelup.js".to_string()));
-        assert_eq!(safe_relative("/camelup.js"), Some("camelup.js".to_string()));
-        assert_eq!(safe_relative("assets/a.ttf"), Some("assets/a.ttf".to_string()));
-        for bad in ["../Cargo.toml", "a/../../b", "/../etc/passwd", "a\\b", "", "/"] {
-            assert_eq!(safe_relative(bad), None, "accepted {bad:?}");
-        }
-    }
-
-    #[test]
-    fn cache_headers_follow_the_contract() {
-        assert_eq!(cache_control("index.html"), "no-store");
-        assert_eq!(
-            cache_control("camelup-9f3ab21c.js"),
-            "public, max-age=31536000, immutable"
-        );
-        assert_eq!(cache_control("camelup.js"), "no-cache");
-        assert_eq!(cache_control("camelup_bg.wasm"), "no-cache");
-        assert_eq!(
-            cache_control("assets/DejaVuSans.ttf"),
-            "public, max-age=31536000, immutable"
-        );
-    }
-
-    #[test]
-    fn mime_types_are_explicit() {
-        assert_eq!(content_type("camelup_bg.wasm"), "application/wasm");
-        assert_eq!(content_type("camelup.js"), "text/javascript; charset=utf-8");
-        assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
-    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, mime)
+        .header(CACHE_CONTROL, cache)
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "strict-origin-when-cross-origin")
+        .header("x-frame-options", "SAMEORIGIN")
+        .body(Body::from(bytes))
+        .unwrap()
 }

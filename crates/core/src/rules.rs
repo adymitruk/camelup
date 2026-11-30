@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use crate::{
-    character_of, initial_leg_tiles, Action, BetType, CamelColor, CamelId, CamelPlacement,
-    CamelStanding, DesertTile, DesertTileType, DieType, FinalBetBreakdown, FinalStanding,
-    GameEvent, GameStartPlayer, LastMove, LegBet, LegBreakdownItem, LegPlayerBreakdown, LegResult,
-    OverallBet, PayoutRow, Phase, Player, ReturnedDesertTile, RngSource, RolledDie, Seat, SeatKind,
-    State, TileHit, AI_NAMES, FINISH_CARDS_PER_PLAYER, OVERALL_PAYOUTS, PYRAMID_TICKETS,
-    SEAT_COUNT_MAX, SEAT_COUNT_MIN, STARTING_COINS, TRACK_SPACES,
+    character_of, initial_leg_tiles, Action, BetType, BotDifficulty, CamelColor, CamelId,
+    CamelPlacement, CamelStanding, DesertTile, DesertTileType, DieType, FinalBetBreakdown,
+    FinalStanding, GameEvent, GameStartPlayer, LastMove, LegBet, LegBreakdownItem,
+    LegPlayerBreakdown, LegResult, OverallBet, PayoutRow, Phase, Player, ReturnedDesertTile,
+    RngSource, RolledDie, Seat, SeatKind, State, TileHit, AI_NAMES, FINISH_CARDS_PER_PLAYER,
+    OVERALL_PAYOUTS, PYRAMID_TICKETS, SEAT_COUNT_MAX, SEAT_COUNT_MIN, STARTING_COINS,
+    TRACK_SPACES,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +270,11 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
                 .and_then(Value::as_u64)
                 .map(|v| v.min(600) as u32)
                 .unwrap_or(60);
+            state.bot_difficulty = p
+                .get("botDifficulty")
+                .and_then(Value::as_str)
+                .and_then(BotDifficulty::from_str_lossy)
+                .unwrap_or(BotDifficulty::Hard);
             state.phase = Phase::Lobby;
             state.seats.clear();
             state.seat_count = 0;
@@ -432,6 +438,20 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
                     "⏱ Turn timer turned off.".to_string()
                 },
             );
+        }
+
+        "BOT_DIFFICULTY_SET" => {
+            if let Some(level) = p
+                .get("botDifficulty")
+                .and_then(Value::as_str)
+                .and_then(BotDifficulty::from_str_lossy)
+            {
+                state.bot_difficulty = level;
+                push_log(
+                    &mut state,
+                    format!("🤖 Bot level set to {}.", level.label()),
+                );
+            }
         }
 
         "TURN_TIMED_OUT" => {

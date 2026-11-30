@@ -1,8 +1,9 @@
 use camelup_core::{
-    action_to_event, ai_action, apply, compute_event_hash, current_player, get_standings,
-    grey_die_target, leg_scoring, overall_scoring, project, random_action, roll_initial_placements,
-    valid_desert_spaces, validate_action, verify_stored_event, Action, BetType, CamelColor,
-    CamelId, DesertTileType, GameEvent, Phase, SeededRng, State, StoredEvent, GENESIS_HASH,
+    action_to_event, ai_action, ai_ev_action, apply, compute_event_hash, current_player,
+    get_standings, grey_die_target, leg_scoring, overall_scoring, project, random_action,
+    roll_initial_placements, valid_desert_spaces, validate_action, verify_stored_event, Action,
+    BetType, BotDifficulty, CamelColor, CamelId, DesertTileType, GameEvent, Phase, SeededRng,
+    State, StoredEvent, GENESIS_HASH,
 };
 use serde_json::json;
 
@@ -354,4 +355,66 @@ fn hash_chain_matches_camelup_v2_event_format() {
     assert!(verify_stored_event(GENESIS_HASH, &rec));
     let recomputed = compute_event_hash(GENESIS_HASH, rec.seq, rec.ts, &rec.actor, &rec.event);
     assert_eq!(recomputed, rec.hash);
+}
+
+#[test]
+fn bot_difficulty_levels_and_events() {
+    // Default is Hard when omitted from TABLE_OPENED
+    let st0 = apply(&State::new(), &GameEvent::new("TABLE_OPENED", json!({ "tableId": "T-B" })));
+    assert_eq!(st0.bot_difficulty, BotDifficulty::Hard);
+
+    // Explicit botDifficulty on TABLE_OPENED and updates via BOT_DIFFICULTY_SET
+    let st_easy = apply(
+        &State::new(),
+        &GameEvent::new("TABLE_OPENED", json!({ "tableId": "T-B", "botDifficulty": "easy" })),
+    );
+    assert_eq!(st_easy.bot_difficulty, BotDifficulty::Easy);
+
+    let st_med = apply(
+        &st_easy,
+        &GameEvent::new("BOT_DIFFICULTY_SET", json!({ "botDifficulty": "medium" })),
+    );
+    assert_eq!(st_med.bot_difficulty, BotDifficulty::Medium);
+
+    // Construct a crystal-clear EV position: Blue is far ahead on space 10, 1 roll left, Blue 5-coin tile available.
+    let mut rng = SeededRng::new(42);
+    let (mut base, _) = setup_two_player_game(&mut rng);
+    base.stacks = vec![Vec::new(); 16];
+    base.stacks[10] = vec![CamelId::Blue];
+    base.stacks[2] = vec![CamelId::Red, CamelId::Green, CamelId::Yellow, CamelId::Purple];
+    base.stacks[14] = vec![CamelId::Black, CamelId::White];
+    base.pyramid_tickets_left = 1;
+    base.pyramid_dice = vec![camelup_core::DieType::Red, camelup_core::DieType::Green];
+
+    let cur_id = current_player(&base).unwrap().id.clone();
+    let optimal = ai_ev_action(&base, &mut SeededRng::new(99));
+    assert_eq!(optimal, Action::LegBet { camel_id: CamelColor::Blue });
+
+    let trials = 600usize;
+    let count_non_optimal = |diff: BotDifficulty| -> usize {
+        let mut s = base.clone();
+        s.bot_difficulty = diff;
+        let mut r = SeededRng::new(2026);
+        let mut non_opt = 0usize;
+        for _ in 0..trials {
+            let act = ai_action(&s, &mut r);
+            assert!(validate_action(&s, &act, &cur_id).is_ok());
+            if act != optimal {
+                non_opt += 1;
+            }
+        }
+        non_opt
+    };
+
+    let hard_diff = count_non_optimal(BotDifficulty::Hard);
+    let med_diff = count_non_optimal(BotDifficulty::Medium);
+    let easy_diff = count_non_optimal(BotDifficulty::Easy);
+
+    assert_eq!(hard_diff, 0, "Hard must always choose the EV-optimal action");
+    // In this position random_action has 8 choices (1/8 hits optimal), so:
+    // Medium non-optimal rate ≈ (1/3)*(7/8) ≈ 29.2% (~175/600)
+    // Easy non-optimal rate   ≈ (2/3)*(7/8) ≈ 58.3% (~350/600)
+    assert!((130..=225).contains(&med_diff), "Medium non-optimal count unexpected: {med_diff}");
+    assert!((300..=400).contains(&easy_diff), "Easy non-optimal count unexpected: {easy_diff}");
+    assert!(hard_diff < med_diff && med_diff < easy_diff);
 }

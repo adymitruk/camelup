@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use ai::{ai_action, estimate_leg_distribution, estimate_race_distribution};
+pub use ai::{ai_action, ai_ev_action, estimate_leg_distribution, estimate_race_distribution};
 pub use rules::{
     action_to_event, apply, carries_racing, current_player, find_camel, get_standings,
     grey_die_target, leading_racing_camel, leg_payout, leg_scoring, overall_scoring, project,
@@ -540,6 +540,34 @@ pub struct CamelStanding {
     pub space: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BotDifficulty {
+    Easy,
+    Medium,
+    #[default]
+    Hard,
+}
+
+impl BotDifficulty {
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "easy" => Some(BotDifficulty::Easy),
+            "medium" => Some(BotDifficulty::Medium),
+            "hard" => Some(BotDifficulty::Hard),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BotDifficulty::Easy => "Easy",
+            BotDifficulty::Medium => "Medium",
+            BotDifficulty::Hard => "Hard",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
@@ -615,6 +643,8 @@ pub struct State {
     pub token_revoked: bool,
     #[serde(default = "default_turn_timeout")]
     pub turn_timeout_sec: u32,
+    #[serde(default)]
+    pub bot_difficulty: BotDifficulty,
     #[serde(default)]
     pub logs: Vec<String>,
 }
@@ -694,6 +724,7 @@ impl State {
             token_expires_at: 0,
             token_revoked: false,
             turn_timeout_sec: 60,
+            bot_difficulty: BotDifficulty::Hard,
             logs: Vec::new(),
         }
     }

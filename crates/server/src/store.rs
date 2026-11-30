@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use camelup_core::{
-    apply, canonical_json, compute_event_hash, sha256_hex, verify_stored_event, GameEvent, Phase,
-    SeatKind, State, StoredEvent, GENESIS_HASH,
+    apply, canonical_json, compute_event_hash, sha256_hex, verify_stored_event, BotDifficulty,
+    GameEvent, Phase, SeatKind, State, StoredEvent, GENESIS_HASH,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,8 @@ pub struct TableSummary {
     pub ai_count: usize,
     #[serde(default = "default_timeout")]
     pub turn_timeout_sec: u32,
+    #[serde(default)]
+    pub bot_difficulty: BotDifficulty,
     #[serde(default)]
     pub players: Vec<String>,
     #[serde(default)]
@@ -370,6 +372,7 @@ impl Store {
                     seat_count: state.seat_count,
                     ai_count: state.ai_count,
                     turn_timeout_sec: state.turn_timeout_sec,
+                    bot_difficulty: state.bot_difficulty,
                     players: state.players.iter().map(|p| p.name.clone()).collect(),
                     seats: state
                         .seats
@@ -411,6 +414,7 @@ impl Store {
         share_token: Option<String>,
         token_expires_at: u64,
         turn_timeout_sec: u32,
+        bot_difficulty: BotDifficulty,
     ) -> Result<String> {
         let id = table_id.unwrap_or_else(|| self.new_table_id());
         if !Self::validate_table_id(&id) {
@@ -427,6 +431,7 @@ impl Store {
                     "shareToken": share_token,
                     "tokenExpiresAt": token_expires_at,
                     "turnTimeoutSec": turn_timeout_sec,
+                    "botDifficulty": bot_difficulty,
                 }),
             ),
             "system",

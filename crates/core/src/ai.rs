@@ -7,10 +7,13 @@
 
 use std::collections::BTreeMap;
 
-use crate::rules::{current_player, find_camel, get_standings, grey_die_target, valid_desert_spaces, validate_action};
+use crate::rules::{
+    current_player, find_camel, get_standings, grey_die_target, random_action, valid_desert_spaces,
+    validate_action,
+};
 use crate::{
-    Action, BetType, CamelColor, CamelId, DesertTile, DesertTileType, DieType, LegBet, RngSource,
-    State, TRACK_SPACES,
+    Action, BetType, BotDifficulty, CamelColor, CamelId, DesertTile, DesertTileType, DieType,
+    LegBet, RngSource, State, TRACK_SPACES,
 };
 
 #[derive(Debug, Clone)]
@@ -428,7 +431,25 @@ fn leg_bets_ev(d: &LegDistribution, bets: &[LegBet]) -> f64 {
     sum
 }
 
+/// Chooses a bot action respecting `state.bot_difficulty`:
+/// - `Hard`: always uses the strategic EV solver (`ai_ev_action`).
+/// - `Medium`: takes a random valid decision 1 out of 3 times, EV solver otherwise.
+/// - `Easy`: takes a random valid decision 2 out of 3 times, EV solver otherwise.
 pub fn ai_action<R: RngSource>(state: &State, rng: &mut R) -> Action {
+    let take_random = match state.bot_difficulty {
+        BotDifficulty::Hard => false,
+        BotDifficulty::Medium => rng.next_usize(3) == 0,
+        BotDifficulty::Easy => rng.next_usize(3) < 2,
+    };
+    if take_random {
+        if let Some(act) = random_action(state, rng) {
+            return act;
+        }
+    }
+    ai_ev_action(state, rng)
+}
+
+pub fn ai_ev_action<R: RngSource>(state: &State, rng: &mut R) -> Action {
     let Some(player) = current_player(state) else {
         return Action::Shake;
     };

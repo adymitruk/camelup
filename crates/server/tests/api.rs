@@ -118,11 +118,13 @@ async fn full_admin_lobby_play_replay_lifecycle() {
                 "seats": 3,
                 "robots": 1,
                 "ttlHours": 24,
-                "turnTimeoutSec": 45
+                "turnTimeoutSec": 45,
+                "botDifficulty": "easy"
             })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(created["view"]["state"]["botDifficulty"], "easy");
     let table_id = created["tableId"].as_str().unwrap().to_string();
     let share_token = created["shareToken"].as_str().unwrap().to_string();
     let host_cookie = format!("{}; {}", admin_cookie, host_cookies.join("; "));
@@ -133,6 +135,7 @@ async fn full_admin_lobby_play_replay_lifecycle() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(info["tableId"], table_id);
+    assert_eq!(info["botDifficulty"], "easy");
     assert_eq!(info["seats"].as_array().unwrap().len(), 3);
 
     let (st, guest_cookies, joined) = h
@@ -158,6 +161,38 @@ async fn full_admin_lobby_play_replay_lifecycle() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(renamed["seats"][1]["name"], "Alex");
+
+    // 5b. Bot difficulty: guest rejected, invalid rejected, host updates to medium
+    let (st, _, _) = h
+        .req(
+            Method::POST,
+            "/api/lobby/bot-difficulty",
+            Some(&guest_cookie),
+            Some(json!({ "tableId": table_id, "botDifficulty": "medium" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = h
+        .req(
+            Method::POST,
+            "/api/lobby/bot-difficulty",
+            Some(&host_cookie),
+            Some(json!({ "tableId": table_id, "botDifficulty": "impossible" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, updated_bot) = h
+        .req(
+            Method::POST,
+            "/api/lobby/bot-difficulty",
+            Some(&host_cookie),
+            Some(json!({ "tableId": table_id, "botDifficulty": "medium" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated_bot["state"]["botDifficulty"], "medium");
 
     // 6. Rotate token invalidates old token
     let (st, _, rotated) = h

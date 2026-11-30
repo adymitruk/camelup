@@ -16,8 +16,8 @@ use axum::routing::{get, post};
 use axum::Router;
 use camelup_core::{
     action_to_event, ai_action, current_player, leg_scoring, overall_scoring, random_action,
-    roll_initial_placements, validate_action, Action, GameEvent, Phase, RngSource, SeatKind,
-    State, StoredEvent, AI_NAMES, SEAT_COUNT_MAX, SEAT_COUNT_MIN,
+    roll_initial_placements, validate_action, Action, BotDifficulty, GameEvent, Phase, RngSource,
+    SeatKind, State, StoredEvent, AI_NAMES, SEAT_COUNT_MAX, SEAT_COUNT_MIN,
 };
 use rand::Rng;
 use serde_json::{json, Value};
@@ -732,6 +732,7 @@ impl AppState {
             "seatCount": st.seat_count,
             "aiCount": st.ai_count,
             "turnTimeoutSec": st.turn_timeout_sec,
+            "botDifficulty": st.bot_difficulty,
             "tokenExpiresAt": st.token_expires_at,
             "hostSid": st.host_sid,
             "mySeats": my_seats,
@@ -752,6 +753,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/lobby/token/rotate", post(lobby_rotate_token))
         .route("/api/lobby/token/revoke", post(lobby_revoke_token))
         .route("/api/lobby/timer", post(lobby_set_timer))
+        .route("/api/lobby/bot-difficulty", post(lobby_set_bot_difficulty))
         .route("/api/lobby/rename", post(lobby_rename))
         .route("/api/lobby/revoke", post(lobby_revoke_player))
         .route("/api/heartbeat", post(heartbeat))
@@ -1515,6 +1517,62 @@ async fn lobby_set_timer(
     )
 }
 
+async fn lobby_set_bot_difficulty(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    if !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Only the host can change the bot level." }),
+        );
+    }
+    if d.state.phase == Phase::Playing {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "Set the bot level before the race starts." }),
+        );
+    }
+    let Some(level) = body
+        .get("botDifficulty")
+        .and_then(Value::as_str)
+        .and_then(BotDifficulty::from_str_lossy)
+    else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Invalid bot level (expected easy, medium, or hard)." }),
+        );
+    };
+    let _ = app.append(
+        &table_id,
+        GameEvent::new("BOT_DIFFICULTY_SET", json!({ "botDifficulty": level })),
+        sid.unwrap_or("admin"),
+    );
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
 async fn lobby_rename(
     AxumState(app): AxumState<Arc<AppState>>,
     headers: HeaderMap,
@@ -2251,6 +2309,7 @@ async fn admin_list_games(
                 "seatCount": st.map(|s| s.seat_count).unwrap_or(row.seat_count),
                 "aiCount": st.map(|s| s.ai_count).unwrap_or(row.ai_count),
                 "turnTimeoutSec": st.map(|s| s.turn_timeout_sec).unwrap_or(row.turn_timeout_sec),
+                "botDifficulty": st.map(|s| s.bot_difficulty).unwrap_or(row.bot_difficulty),
                 "checkpoints": idx.map(|i| i.checkpoints.len()).unwrap_or(0),
                 "seats": st.map(|s| s.seats.iter().map(|r| json!({"seat": r.seat, "kind": r.kind, "name": r.name})).collect::<Vec<_>>()).unwrap_or_default(),
                 "updatedAt": row.updated_at,
@@ -2292,6 +2351,11 @@ async fn admin_create_game(
         .and_then(Value::as_u64)
         .unwrap_or(60)
         .min(600) as u32;
+    let bot_difficulty = body
+        .get("botDifficulty")
+        .and_then(Value::as_str)
+        .and_then(BotDifficulty::from_str_lossy)
+        .unwrap_or(BotDifficulty::Hard);
     let ttl_hours = body.get("ttlHours").and_then(Value::as_f64).unwrap_or(24.0);
     let token_expires_at = if ttl_hours > 0.0 {
         now_ms() + (ttl_hours * 3600.0 * 1000.0) as u64
@@ -2306,6 +2370,7 @@ async fn admin_create_game(
         Some(share_token.clone()),
         token_expires_at,
         turn_timeout_sec,
+        bot_difficulty,
     ) {
         Ok(id) => id,
         Err(e) => {
@@ -2322,6 +2387,7 @@ async fn admin_create_game(
             "label": label,
             "seats": seat_count,
             "robots": robot_count,
+            "botDifficulty": bot_difficulty,
             "expiresAt": token_expires_at,
         }),
     );

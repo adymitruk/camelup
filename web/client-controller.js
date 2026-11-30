@@ -1392,6 +1392,12 @@
       /* ===================================================================
          LOBBY RENDERING
          =================================================================== */
+      function botDifficultyLabel(level) {
+        if (level === 'easy') return 'Easy';
+        if (level === 'medium') return 'Medium';
+        return 'Hard';
+      }
+
       function showLobby(view) {
         const st = view.state;
         State.finishedShown = false;
@@ -1523,7 +1529,8 @@
 
         const humans = st.seats.filter((r) => r.kind === 'human').length;
         const openHumans = st.seats.filter((r) => r.kind === 'human' && !r.sid).length;
-        $('lobby-status').textContent = `${st.seats.length}/${maxSeats} seats · ${humans} human · ${st.aiCount} robot${st.aiCount === 1 ? '' : 's'}`;
+        const botLevelTag = st.aiCount > 0 ? ` (${botDifficultyLabel(st.botDifficulty)})` : '';
+        $('lobby-status').textContent = `${st.seats.length}/${maxSeats} seats · ${humans} human · ${st.aiCount} robot${st.aiCount === 1 ? '' : 's'}${botLevelTag}`;
 
         // Mixed local + remote: let this screen claim additional open characters!
         const addLocalBtn = $('add-local-player-btn');
@@ -1545,6 +1552,11 @@
           const timerSel = $('lobby-timer');
           const seconds = String(st.turnTimeoutSec == null ? 60 : st.turnTimeoutSec);
           if ([...timerSel.options].some((o) => o.value === seconds)) timerSel.value = seconds;
+          const botSel = $('lobby-bot-difficulty');
+          if (botSel) {
+            const level = st.botDifficulty || 'hard';
+            if ([...botSel.options].some((o) => o.value === level)) botSel.value = level;
+          }
           $('start-game-btn').disabled = st.seats.length < 2;
           $('host-hint').textContent = st.seats.length < 2
             ? 'Add at least 2 seats to start.'
@@ -2501,11 +2513,12 @@
           const name = typedName || localStorage.getItem('camelup_v2_name') || 'Explorer';
           const ttlHours = Number($('admin-token-ttl').value);
           const turnTimeoutSec = Number($('admin-turn-timer').value);
+          const botDifficulty = ($('admin-bot-difficulty') && $('admin-bot-difficulty').value) || 'hard';
           if (joinAsHost && typedName) localStorage.setItem('camelup_v2_name', typedName);
 
           const res = await api('api/admin/games', {
             method: 'POST',
-            body: { label, name: joinAsHost ? name : '', seats: State.createSeats, robots: State.createRobots, ttlHours, turnTimeoutSec, joinAsHost }
+            body: { label, name: joinAsHost ? name : '', seats: State.createSeats, robots: State.createRobots, ttlHours, turnTimeoutSec, botDifficulty, joinAsHost }
           });
 
           const url = buildInviteUrl(res.shareToken);
@@ -2556,7 +2569,7 @@
                 <span class="font-mono text-[11px] text-amber-300/90">${esc(g.shareToken || '—')}</span>
                 ${statusBadge}
               </div>
-              <span class="text-[10px] text-amber-200/60">${g.seatCount} seats · ${g.aiCount} AI · ${g.seq} ev · ${g.checkpoints} ckpt</span>
+              <span class="text-[10px] text-amber-200/60">${g.seatCount} seats · ${g.aiCount} AI${g.aiCount > 0 ? ` (${botDifficultyLabel(g.botDifficulty)})` : ''} · ${g.seq} ev · ${g.checkpoints} ckpt</span>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
               <button data-act="copy" class="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-[11px] font-semibold">📋 Copy Link</button>
@@ -2687,6 +2700,11 @@
         $('lobby-timer').addEventListener('change', async (e) => {
           try {
             render(await api('api/lobby/timer', { method: 'POST', body: { tableId: State.tableId, seconds: Number(e.target.value) } }));
+          } catch (err) { showToast(err.message, 'error'); await refresh(); }
+        });
+        $('lobby-bot-difficulty').addEventListener('change', async (e) => {
+          try {
+            render(await api('api/lobby/bot-difficulty', { method: 'POST', body: { tableId: State.tableId, botDifficulty: e.target.value } }));
           } catch (err) { showToast(err.message, 'error'); await refresh(); }
         });
         $('start-game-btn').addEventListener('click', async () => {

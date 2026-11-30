@@ -357,6 +357,8 @@ pub struct Seat {
     pub pid: Option<String>,
     #[serde(default)]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_difficulty: Option<BotDifficulty>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +377,8 @@ pub struct Player {
     pub name: String,
     #[serde(rename = "isAI", default)]
     pub is_ai: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_difficulty: Option<BotDifficulty>,
     #[serde(default)]
     pub seat: usize,
     #[serde(default)]
@@ -782,6 +786,8 @@ pub struct GameStartPlayer {
     pub seat: Option<usize>,
     #[serde(rename = "isAI", default)]
     pub is_ai: bool,
+    #[serde(default)]
+    pub bot_difficulty: Option<BotDifficulty>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

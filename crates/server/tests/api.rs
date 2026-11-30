@@ -162,13 +162,26 @@ async fn full_admin_lobby_play_replay_lifecycle() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(renamed["seats"][1]["name"], "Alex");
 
-    // 5b. Bot difficulty: guest rejected, invalid rejected, host updates to medium
+    // 5b. Per-bot difficulty: guest rejected, invalid rejected, non-AI seat rejected,
+    //     and updating one bot seat does not change another bot seat!
+    let (st, _, added_bot) = h
+        .req(
+            Method::POST,
+            "/api/lobby/seat",
+            Some(&host_cookie),
+            Some(json!({ "tableId": table_id, "kind": "ai", "botDifficulty": "hard" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(added_bot["seats"][2]["botDifficulty"], "easy");
+    assert_eq!(added_bot["seats"][3]["botDifficulty"], "hard");
+
     let (st, _, _) = h
         .req(
             Method::POST,
             "/api/lobby/bot-difficulty",
             Some(&guest_cookie),
-            Some(json!({ "tableId": table_id, "botDifficulty": "medium" })),
+            Some(json!({ "tableId": table_id, "seat": 2, "botDifficulty": "medium" })),
         )
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -178,7 +191,17 @@ async fn full_admin_lobby_play_replay_lifecycle() {
             Method::POST,
             "/api/lobby/bot-difficulty",
             Some(&host_cookie),
-            Some(json!({ "tableId": table_id, "botDifficulty": "impossible" })),
+            Some(json!({ "tableId": table_id, "seat": 2, "botDifficulty": "impossible" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = h
+        .req(
+            Method::POST,
+            "/api/lobby/bot-difficulty",
+            Some(&host_cookie),
+            Some(json!({ "tableId": table_id, "seat": 0, "botDifficulty": "medium" })),
         )
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -188,11 +211,23 @@ async fn full_admin_lobby_play_replay_lifecycle() {
             Method::POST,
             "/api/lobby/bot-difficulty",
             Some(&host_cookie),
-            Some(json!({ "tableId": table_id, "botDifficulty": "medium" })),
+            Some(json!({ "tableId": table_id, "seat": 2, "botDifficulty": "medium" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(updated_bot["state"]["botDifficulty"], "medium");
+    assert_eq!(updated_bot["seats"][2]["botDifficulty"], "medium");
+    assert_eq!(updated_bot["seats"][3]["botDifficulty"], "hard");
+
+    // Clean up extra seat 3 so remaining lifecycle assertions match 3 seats
+    let (st, _, _) = h
+        .req(
+            Method::POST,
+            "/api/lobby/remove",
+            Some(&host_cookie),
+            Some(json!({ "tableId": table_id, "seat": 3 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
 
     // 6. Rotate token invalidates old token
     let (st, _, rotated) = h

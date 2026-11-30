@@ -431,12 +431,16 @@ fn leg_bets_ev(d: &LegDistribution, bets: &[LegBet]) -> f64 {
     sum
 }
 
-/// Chooses a bot action respecting `state.bot_difficulty`:
+/// Chooses a bot action respecting the current bot's individual difficulty
+/// (falling back to `state.bot_difficulty`):
 /// - `Hard`: always uses the strategic EV solver (`ai_ev_action`).
 /// - `Medium`: takes a random valid decision 1 out of 3 times, EV solver otherwise.
 /// - `Easy`: takes a random valid decision 2 out of 3 times, EV solver otherwise.
 pub fn ai_action<R: RngSource>(state: &State, rng: &mut R) -> Action {
-    let take_random = match state.bot_difficulty {
+    let difficulty = current_player(state)
+        .and_then(|p| p.bot_difficulty)
+        .unwrap_or(state.bot_difficulty);
+    let take_random = match difficulty {
         BotDifficulty::Hard => false,
         BotDifficulty::Medium => rng.next_usize(3) == 0,
         BotDifficulty::Easy => rng.next_usize(3) < 2,

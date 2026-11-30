@@ -274,12 +274,14 @@ impl AppState {
                 used_names.insert(fresh.clone());
                 fresh
             };
+            let bot_diff = row.bot_difficulty.unwrap_or(d.state.bot_difficulty);
             players.push(json!({
                 "pid": format!("ai-{table_id}-{}", row.seat),
                 "sid": format!("bot-{table_id}-{}", row.seat),
                 "name": name,
                 "seat": row.seat,
-                "isAI": true
+                "isAI": true,
+                "botDifficulty": bot_diff
             }));
         }
 
@@ -624,6 +626,7 @@ impl AppState {
                     "sid": row.sid,
                     "pid": row.pid,
                     "name": row.name,
+                    "botDifficulty": if row.kind == SeatKind::Ai { Some(row.bot_difficulty.unwrap_or(st.bot_difficulty)) } else { None },
                     "connected": connected,
                 })
             })
@@ -714,6 +717,7 @@ impl AppState {
                     "seat": row.seat,
                     "kind": row.kind,
                     "name": if row.kind == SeatKind::Human && row.sid.is_none() { "" } else { row.name.as_str() },
+                    "botDifficulty": if row.kind == SeatKind::Ai { Some(row.bot_difficulty.unwrap_or(st.bot_difficulty)) } else { None },
                     "mine": sess.map(|s| row.sid.as_deref() == Some(s.sid.as_str())).unwrap_or(false),
                     "isHost": row.kind == SeatKind::Human && row.sid.is_some() && row.sid == st.host_sid,
                     "connected": connected,
@@ -1301,9 +1305,19 @@ async fn lobby_add_seat(
     } else {
         String::new()
     };
+    let payload = if kind == "ai" {
+        let level = body
+            .get("botDifficulty")
+            .and_then(Value::as_str)
+            .and_then(BotDifficulty::from_str_lossy)
+            .unwrap_or(d.state.bot_difficulty);
+        json!({ "seat": seat, "kind": kind, "name": name, "botDifficulty": level })
+    } else {
+        json!({ "seat": seat, "kind": kind, "name": name })
+    };
     let _ = app.append(
         &table_id,
-        GameEvent::new("SEAT_ADDED", json!({ "seat": seat, "kind": kind, "name": name })),
+        GameEvent::new("SEAT_ADDED", payload),
         sid.unwrap_or("admin"),
     );
     json_resp(
@@ -1562,9 +1576,25 @@ async fn lobby_set_bot_difficulty(
             json!({ "error": "Invalid bot level (expected easy, medium, or hard)." }),
         );
     };
+    let event_payload = if let Some(seat) = body.get("seat").and_then(Value::as_u64).map(|v| v as usize) {
+        let is_ai_seat = d
+            .state
+            .seats
+            .iter()
+            .any(|s| s.seat == seat && s.kind == SeatKind::Ai);
+        if !is_ai_seat {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "That seat is not a robot." }),
+            );
+        }
+        json!({ "seat": seat, "botDifficulty": level })
+    } else {
+        json!({ "botDifficulty": level })
+    };
     let _ = app.append(
         &table_id,
-        GameEvent::new("BOT_DIFFICULTY_SET", json!({ "botDifficulty": level })),
+        GameEvent::new("BOT_DIFFICULTY_SET", event_payload),
         sid.unwrap_or("admin"),
     );
     json_resp(
@@ -2311,7 +2341,12 @@ async fn admin_list_games(
                 "turnTimeoutSec": st.map(|s| s.turn_timeout_sec).unwrap_or(row.turn_timeout_sec),
                 "botDifficulty": st.map(|s| s.bot_difficulty).unwrap_or(row.bot_difficulty),
                 "checkpoints": idx.map(|i| i.checkpoints.len()).unwrap_or(0),
-                "seats": st.map(|s| s.seats.iter().map(|r| json!({"seat": r.seat, "kind": r.kind, "name": r.name})).collect::<Vec<_>>()).unwrap_or_default(),
+                "seats": st.map(|s| s.seats.iter().map(|r| json!({
+                    "seat": r.seat,
+                    "kind": r.kind,
+                    "name": r.name,
+                    "botDifficulty": if r.kind == SeatKind::Ai { Some(r.bot_difficulty.unwrap_or(s.bot_difficulty)) } else { None },
+                })).collect::<Vec<_>>()).unwrap_or_default(),
                 "updatedAt": row.updated_at,
             });
             (row.updated_at, obj)
@@ -2356,6 +2391,19 @@ async fn admin_create_game(
         .and_then(Value::as_str)
         .and_then(BotDifficulty::from_str_lossy)
         .unwrap_or(BotDifficulty::Hard);
+    let bot_difficulties: Vec<BotDifficulty> = body
+        .get("botDifficulties")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|v| {
+                    v.as_str()
+                        .and_then(BotDifficulty::from_str_lossy)
+                        .unwrap_or(bot_difficulty)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let ttl_hours = body.get("ttlHours").and_then(Value::as_f64).unwrap_or(24.0);
     let token_expires_at = if ttl_hours > 0.0 {
         now_ms() + (ttl_hours * 3600.0 * 1000.0) as u64
@@ -2425,21 +2473,33 @@ async fn admin_create_game(
     let human_target = seat_count - robot_count;
     for seat in seat_start..seat_count {
         let is_bot = seat >= human_target;
+        let bot_idx = seat.saturating_sub(human_target);
         let ai_name = if is_bot {
-            AI_NAMES[(seat - human_target) % AI_NAMES.len()]
+            AI_NAMES[bot_idx % AI_NAMES.len()]
         } else {
             ""
         };
+        let payload = if is_bot {
+            let lvl = bot_difficulties
+                .get(bot_idx)
+                .copied()
+                .unwrap_or(bot_difficulty);
+            json!({
+                "seat": seat,
+                "kind": "ai",
+                "name": ai_name,
+                "botDifficulty": lvl,
+            })
+        } else {
+            json!({
+                "seat": seat,
+                "kind": "human",
+                "name": ai_name,
+            })
+        };
         let _ = app.append(
             &table_id,
-            GameEvent::new(
-                "SEAT_ADDED",
-                json!({
-                    "seat": seat,
-                    "kind": if is_bot { "ai" } else { "human" },
-                    "name": ai_name,
-                }),
-            ),
+            GameEvent::new("SEAT_ADDED", payload),
             "admin",
         );
     }

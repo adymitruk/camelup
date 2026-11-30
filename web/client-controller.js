@@ -313,6 +313,7 @@
         chosenSeat: undefined,
         createSeats: 4,
         createRobots: 1,
+        createBotLevels: ['hard', 'hard', 'hard', 'hard'],
 
         // Inline non-obscuring action tray state
         inlineMode: null,        // null | 'legBet' | 'desert' | 'raceBet'
@@ -568,8 +569,7 @@
           ? 'Pick another character on this screen'
           : (info.phase === 'lobby' ? 'Choose your character (live synced)' : (info.phase === 'playing' ? 'Race in progress — watch live!' : 'Race finished'));
         $('invite-title').textContent = info.label || 'Camel Up Table';
-        const pickerBotTag = info.aiCount > 0 ? ` (${botDifficultyLabel(info.botDifficulty)})` : '';
-        $('invite-label').textContent = `${rows.length} seats · ${info.aiCount} robot${info.aiCount === 1 ? '' : 's'}${pickerBotTag} · ${formatExpiry(info.tokenExpiresAt)}`;
+        $('invite-label').textContent = `${rows.length} seats · ${info.aiCount} robot${info.aiCount === 1 ? '' : 's'} · ${formatExpiry(info.tokenExpiresAt)}`;
 
         const grid = $('seat-grid');
         grid.innerHTML = '';
@@ -585,10 +585,11 @@
           const base = 'seat-btn w-full px-3 py-2.5 rounded-xl border transition';
 
           if (row.kind === 'ai') {
+            const rowLvl = row.botDifficulty || info.botDifficulty || 'hard';
             btn.className = `${base} bg-black/25 border-white/5 opacity-60`;
             btn.disabled = true;
             btn.innerHTML = `<div class="flex items-center justify-between text-[10px] uppercase tracking-wider" style="color:${ch.color}">
-                <span>${ch.icon} ${ch.name}</span><span>🤖 ${botDifficultyLabel(info.botDifficulty)}</span></div>
+                <span>${ch.icon} ${ch.name}</span><span>🤖 ${botDifficultyLabel(rowLvl)}</span></div>
               <div class="text-xs font-semibold text-amber-100/65 truncate">${esc(row.name || 'Robot')}</div>`;
           } else if (row.name) {
             btn.className = `${base} bg-black/30 border-amber-500/15 taken`;
@@ -1472,13 +1473,40 @@
           colAction.className = 'flex items-center justify-end gap-1';
 
           if (row.kind === 'ai') {
+            const rowLvl = row.botDifficulty || st.botDifficulty || 'hard';
             el.classList.add('bg-sky-500/10', 'border-sky-400/20');
             colName.innerHTML = `<span class="w-1.5 h-1.5 rounded-full shrink-0 bg-sky-400"></span>
               <span class="w-4 text-center shrink-0 text-xs sm:text-sm">${ch.icon}</span>
               <span class="text-xs sm:text-sm text-sky-200 font-medium truncate">${esc(row.name || 'Robot')}</span>
               <span class="text-[10px] opacity-65 shrink-0">(${ch.name})</span>`;
-            colRole.classList.add('text-sky-300/75');
-            colRole.textContent = `🤖 ${botDifficultyLabel(st.botDifficulty)} bot`;
+            if (isHost) {
+              const sel = document.createElement('select');
+              sel.className = 'w-full px-1.5 py-0.5 rounded-lg bg-stone-950 border border-sky-400/35 text-[11px] font-semibold text-sky-200 normal-case tracking-normal cursor-pointer';
+              sel.dataset.botSeat = String(row.seat);
+              sel.title = 'Choose bot difficulty';
+              [['easy', '🤖 Easy'], ['medium', '🤖 Medium'], ['hard', '🤖 Hard']].forEach(([val, lbl]) => {
+                const opt = document.createElement('option');
+                opt.value = val;
+                opt.textContent = lbl;
+                if (val === rowLvl) opt.selected = true;
+                sel.appendChild(opt);
+              });
+              sel.onchange = async () => {
+                try {
+                  render(await api('api/lobby/bot-difficulty', {
+                    method: 'POST',
+                    body: { tableId: State.tableId, seat: row.seat, botDifficulty: sel.value }
+                  }));
+                } catch (err) {
+                  showToast(err.message, 'error');
+                  await refresh();
+                }
+              };
+              colRole.appendChild(sel);
+            } else {
+              colRole.classList.add('text-sky-300/75');
+              colRole.textContent = `🤖 ${botDifficultyLabel(rowLvl)}`;
+            }
           } else if (row.sid) {
             el.classList.add('bg-amber-500/15', 'border-amber-400/25');
             colName.innerHTML = `<span class="w-1.5 h-1.5 rounded-full shrink-0 ${connected ? 'bg-emerald-400' : 'bg-rose-400'}"></span>
@@ -1530,8 +1558,7 @@
 
         const humans = st.seats.filter((r) => r.kind === 'human').length;
         const openHumans = st.seats.filter((r) => r.kind === 'human' && !r.sid).length;
-        const botLevelTag = st.aiCount > 0 ? ` (${botDifficultyLabel(st.botDifficulty)})` : '';
-        $('lobby-status').textContent = `${st.seats.length}/${maxSeats} seats · ${humans} human · ${st.aiCount} robot${st.aiCount === 1 ? '' : 's'}${botLevelTag}`;
+        $('lobby-status').textContent = `${st.seats.length}/${maxSeats} seats · ${humans} human · ${st.aiCount} robot${st.aiCount === 1 ? '' : 's'}`;
 
         // Mixed local + remote: let this screen claim additional open characters!
         const addLocalBtn = $('add-local-player-btn');
@@ -1553,11 +1580,6 @@
           const timerSel = $('lobby-timer');
           const seconds = String(st.turnTimeoutSec == null ? 60 : st.turnTimeoutSec);
           if ([...timerSel.options].some((o) => o.value === seconds)) timerSel.value = seconds;
-          const botSel = $('lobby-bot-difficulty');
-          if (botSel) {
-            const level = st.botDifficulty || 'hard';
-            if ([...botSel.options].some((o) => o.value === level)) botSel.value = level;
-          }
           $('start-game-btn').disabled = st.seats.length < 2;
           $('host-hint').textContent = st.seats.length < 2
             ? 'Add at least 2 seats to start.'
@@ -2501,10 +2523,40 @@
         } catch (err) { showToast(err.message, 'error'); }
       }
 
+      const CREATE_AI_NAMES = ['Cleopatra AI', 'Ramses AI', 'Anubis AI', 'Nefertiti AI', 'Tut AI'];
+
       function renderCreateCounts() {
         State.createRobots = Math.min(State.createRobots, State.createSeats - 1);
         $('seats-value').textContent = String(State.createSeats);
         $('robots-value').textContent = String(State.createRobots);
+        while (State.createBotLevels.length < State.createRobots) State.createBotLevels.push('hard');
+
+        const wrap = $('admin-bot-levels-wrap');
+        const list = $('admin-bot-levels');
+        if (!wrap || !list) return;
+        wrap.classList.toggle('hidden', State.createRobots === 0);
+        list.innerHTML = '';
+        for (let i = 0; i < State.createRobots; i++) {
+          const row = document.createElement('div');
+          row.className = 'flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-sky-500/10 border border-sky-400/20';
+          const lbl = document.createElement('span');
+          lbl.className = 'text-xs text-sky-200 font-medium truncate';
+          lbl.textContent = `🤖 ${CREATE_AI_NAMES[i % CREATE_AI_NAMES.length]}`;
+          const sel = document.createElement('select');
+          sel.className = 'px-2 py-0.5 rounded-lg bg-stone-950 border border-sky-400/35 text-xs text-sky-100 cursor-pointer';
+          sel.dataset.createBotIdx = String(i);
+          [['easy', 'Easy'], ['medium', 'Medium'], ['hard', 'Hard']].forEach(([val, text]) => {
+            const opt = document.createElement('option');
+            opt.value = val;
+            opt.textContent = text;
+            if ((State.createBotLevels[i] || 'hard') === val) opt.selected = true;
+            sel.appendChild(opt);
+          });
+          sel.onchange = () => { State.createBotLevels[i] = sel.value; };
+          row.appendChild(lbl);
+          row.appendChild(sel);
+          list.appendChild(row);
+        }
       }
 
       async function createGame({ joinAsHost }) {
@@ -2514,12 +2566,13 @@
           const name = typedName || localStorage.getItem('camelup_v2_name') || 'Explorer';
           const ttlHours = Number($('admin-token-ttl').value);
           const turnTimeoutSec = Number($('admin-turn-timer').value);
-          const botDifficulty = ($('admin-bot-difficulty') && $('admin-bot-difficulty').value) || 'hard';
+          const botDifficulties = State.createBotLevels.slice(0, State.createRobots);
+          const botDifficulty = botDifficulties[0] || 'hard';
           if (joinAsHost && typedName) localStorage.setItem('camelup_v2_name', typedName);
 
           const res = await api('api/admin/games', {
             method: 'POST',
-            body: { label, name: joinAsHost ? name : '', seats: State.createSeats, robots: State.createRobots, ttlHours, turnTimeoutSec, botDifficulty, joinAsHost }
+            body: { label, name: joinAsHost ? name : '', seats: State.createSeats, robots: State.createRobots, ttlHours, turnTimeoutSec, botDifficulty, botDifficulties, joinAsHost }
           });
 
           const url = buildInviteUrl(res.shareToken);
@@ -2562,6 +2615,14 @@
               ? '<span class="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[10px]">EXPIRED</span>'
               : `<span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">${g.phase.toUpperCase()} · ${formatExpiry(g.tokenExpiresAt)}</span>`);
 
+          const aiLevels = (g.seats || [])
+            .filter((s) => s.kind === 'ai')
+            .map((s) => botDifficultyLabel(s.botDifficulty || g.botDifficulty));
+          const uniqueAiLevels = [...new Set(aiLevels)];
+          const aiSummary = g.aiCount > 0
+            ? `${g.aiCount} AI (${uniqueAiLevels.length ? uniqueAiLevels.join('/') : botDifficultyLabel(g.botDifficulty)})`
+            : '0 AI';
+
           const card = document.createElement('div');
           card.className = 'rounded-xl bg-black/40 border border-amber-500/20 p-3 flex flex-col gap-2';
           card.innerHTML = `<div class="flex flex-wrap items-center justify-between gap-2">
@@ -2570,7 +2631,7 @@
                 <span class="font-mono text-[11px] text-amber-300/90">${esc(g.shareToken || '—')}</span>
                 ${statusBadge}
               </div>
-              <span class="text-[10px] text-amber-200/60">${g.seatCount} seats · ${g.aiCount} AI${g.aiCount > 0 ? ` (${botDifficultyLabel(g.botDifficulty)})` : ''} · ${g.seq} ev · ${g.checkpoints} ckpt</span>
+              <span class="text-[10px] text-amber-200/60">${g.seatCount} seats · ${aiSummary} · ${g.seq} ev · ${g.checkpoints} ckpt</span>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
               <button data-act="copy" class="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-[11px] font-semibold">📋 Copy Link</button>
@@ -2701,11 +2762,6 @@
         $('lobby-timer').addEventListener('change', async (e) => {
           try {
             render(await api('api/lobby/timer', { method: 'POST', body: { tableId: State.tableId, seconds: Number(e.target.value) } }));
-          } catch (err) { showToast(err.message, 'error'); await refresh(); }
-        });
-        $('lobby-bot-difficulty').addEventListener('change', async (e) => {
-          try {
-            render(await api('api/lobby/bot-difficulty', { method: 'POST', body: { tableId: State.tableId, botDifficulty: e.target.value } }));
           } catch (err) { showToast(err.message, 'error'); await refresh(); }
         });
         $('start-game-btn').addEventListener('click', async () => {

@@ -322,6 +322,7 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
                     sid: Some(sid.clone()),
                     pid: Some(pid),
                     name: name.clone(),
+                    bot_difficulty: None,
                 });
             }
             state.seats.sort_by_key(|s| s.seat);
@@ -446,11 +447,42 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
                 .and_then(Value::as_str)
                 .and_then(BotDifficulty::from_str_lossy)
             {
-                state.bot_difficulty = level;
-                push_log(
-                    &mut state,
-                    format!("🤖 Bot level set to {}.", level.label()),
-                );
+                if let Some(seat) = p.get("seat").and_then(Value::as_u64).map(|v| v as usize) {
+                    let mut bot_name = None;
+                    if let Some(row) = state.seats.iter_mut().find(|s| s.seat == seat && s.kind == SeatKind::Ai) {
+                        row.bot_difficulty = Some(level);
+                        bot_name = Some(row.name.clone());
+                    }
+                    if let Some(pl) = state.players.iter_mut().find(|pl| pl.seat == seat && pl.is_ai) {
+                        pl.bot_difficulty = Some(level);
+                        if bot_name.is_none() {
+                            bot_name = Some(pl.name.clone());
+                        }
+                    }
+                    if let Some(name) = bot_name {
+                        let display = if name.is_empty() { format!("Seat {}", seat + 1) } else { name };
+                        push_log(
+                            &mut state,
+                            format!("🤖 {display} set to {}.", level.label()),
+                        );
+                    }
+                } else {
+                    state.bot_difficulty = level;
+                    for row in &mut state.seats {
+                        if row.kind == SeatKind::Ai {
+                            row.bot_difficulty = Some(level);
+                        }
+                    }
+                    for pl in &mut state.players {
+                        if pl.is_ai {
+                            pl.bot_difficulty = Some(level);
+                        }
+                    }
+                    push_log(
+                        &mut state,
+                        format!("🤖 Bot level set to {}.", level.label()),
+                    );
+                }
             }
         }
 
@@ -500,20 +532,33 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            let bot_difficulty = if kind == SeatKind::Ai {
+                Some(
+                    p.get("botDifficulty")
+                        .and_then(Value::as_str)
+                        .and_then(BotDifficulty::from_str_lossy)
+                        .unwrap_or(state.bot_difficulty),
+                )
+            } else {
+                None
+            };
             state.seats.push(Seat {
                 seat,
                 kind,
                 name: name.clone(),
                 sid,
                 pid,
+                bot_difficulty,
             });
             state.seats.sort_by_key(|s| s.seat);
             recompute_seats(&mut state);
             let ch = character_of(seat);
+            let default_lvl = state.bot_difficulty;
             push_log(
                 &mut state,
                 if kind == SeatKind::Ai {
-                    format!("🤖 {name} added ({}).", ch.name)
+                    let lvl = bot_difficulty.unwrap_or(default_lvl).label();
+                    format!("🤖 {name} ({lvl}) added ({}).", ch.name)
                 } else {
                     format!("{} Open human seat added ({}).", ch.icon, ch.name)
                 },
@@ -550,6 +595,7 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
                     for pl in &mut state.players {
                         if pl.sid == sid && (seat_opt.is_none() || seat_opt == Some(pl.seat)) {
                             pl.is_ai = true;
+                            pl.bot_difficulty = Some(state.bot_difficulty);
                             pl.sid = format!("bot-{tid}-{}", pl.seat);
                         }
                     }
@@ -621,6 +667,11 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
                     },
                     sid: None,
                     pid: None,
+                    bot_difficulty: if i < humans {
+                        None
+                    } else {
+                        Some(state.bot_difficulty)
+                    },
                 })
                 .collect();
             recompute_seats(&mut state);
@@ -644,11 +695,27 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
                         .unwrap_or_else(|| format!("p-{idx}"));
                     let sid = pl.sid.unwrap_or_else(|| id.clone());
                     let seat = pl.seat.unwrap_or(idx);
+                    let bot_difficulty = if pl.is_ai {
+                        Some(
+                            pl.bot_difficulty
+                                .or_else(|| {
+                                    state
+                                        .seats
+                                        .iter()
+                                        .find(|s| s.seat == seat)
+                                        .and_then(|s| s.bot_difficulty)
+                                })
+                                .unwrap_or(state.bot_difficulty),
+                        )
+                    } else {
+                        None
+                    };
                     Player {
                         id,
                         sid,
                         name: pl.name,
                         is_ai: pl.is_ai,
+                        bot_difficulty,
                         seat,
                         index: idx,
                         color: character_of(seat).color.to_string(),

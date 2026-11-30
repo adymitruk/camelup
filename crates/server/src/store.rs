@@ -40,6 +40,8 @@ pub struct SeatSummary {
     pub kind: SeatKind,
     #[serde(default)]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_difficulty: Option<BotDifficulty>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,6 +383,7 @@ impl Store {
                             seat: s.seat,
                             kind: s.kind,
                             name: s.name.clone(),
+                            bot_difficulty: s.bot_difficulty,
                         })
                         .collect(),
                     updated_at: now_ms(),

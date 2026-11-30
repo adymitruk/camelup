@@ -1156,7 +1156,7 @@
 
             // Update nameplate texture when changed
             const labelTop = `${isHostSeat ? '👑 ' : ''}${style.icon} ${p.name}${p.isAI ? ' 🤖' : ''}`;
-            const botTag = (this.botDifficulty || 'hard').toUpperCase();
+            const botTag = (p.botDifficulty || this.botDifficulty || 'hard').toUpperCase();
             const statusTag = p.isAI ? botTag : (connected ? '' : 'OFFLINE');
             const labelSub = `${p.coins != null ? p.coins : 3}💰 · 🎟${p.pyramidTickets || 0} · 🃏${p.raceCardsLeft != null ? p.raceCardsLeft : 5}${statusTag ? ' · ' + statusTag : ''}`;
             const sig = `${labelTop}|${labelSub}|${statusColor}|${isHostSeat}`;
@@ -1255,6 +1255,7 @@
             seat: row.seat,
             name: row.kind === 'ai' ? (row.name || 'Robot') : (row.name || 'Open Seat'),
             isAI: row.kind === 'ai',
+            botDifficulty: row.botDifficulty || botDifficulty || null,
             connected: row.kind === 'ai' ? true : !!row.name,
             coins: 3,
             pyramidTickets: 0,

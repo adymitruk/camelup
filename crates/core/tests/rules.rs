@@ -376,6 +376,31 @@ fn bot_difficulty_levels_and_events() {
     );
     assert_eq!(st_med.bot_difficulty, BotDifficulty::Medium);
 
+    // Per-bot difficulty: two AI seats tailored independently
+    let st_two = apply(
+        &apply(
+            &st0,
+            &GameEvent::new(
+                "SEAT_ADDED",
+                json!({ "seat": 1, "kind": "ai", "name": "Cleopatra AI", "botDifficulty": "easy" }),
+            ),
+        ),
+        &GameEvent::new(
+            "SEAT_ADDED",
+            json!({ "seat": 2, "kind": "ai", "name": "Ramses AI", "botDifficulty": "hard" }),
+        ),
+    );
+    assert_eq!(st_two.seats[0].bot_difficulty, Some(BotDifficulty::Easy));
+    assert_eq!(st_two.seats[1].bot_difficulty, Some(BotDifficulty::Hard));
+
+    // Changing only seat 1 leaves seat 2 untouched!
+    let st_tailored = apply(
+        &st_two,
+        &GameEvent::new("BOT_DIFFICULTY_SET", json!({ "seat": 1, "botDifficulty": "medium" })),
+    );
+    assert_eq!(st_tailored.seats[0].bot_difficulty, Some(BotDifficulty::Medium));
+    assert_eq!(st_tailored.seats[1].bot_difficulty, Some(BotDifficulty::Hard));
+
     // Construct a crystal-clear EV position: Blue is far ahead on space 10, 1 roll left, Blue 5-coin tile available.
     let mut rng = SeededRng::new(42);
     let (mut base, _) = setup_two_player_game(&mut rng);
@@ -390,10 +415,12 @@ fn bot_difficulty_levels_and_events() {
     let optimal = ai_ev_action(&base, &mut SeededRng::new(99));
     assert_eq!(optimal, Action::LegBet { camel_id: CamelColor::Blue });
 
+    // Verify per-player bot_difficulty overrides table default
     let trials = 600usize;
     let count_non_optimal = |diff: BotDifficulty| -> usize {
         let mut s = base.clone();
-        s.bot_difficulty = diff;
+        s.bot_difficulty = BotDifficulty::Hard;
+        s.players[0].bot_difficulty = Some(diff);
         let mut r = SeededRng::new(2026);
         let mut non_opt = 0usize;
         for _ in 0..trials {

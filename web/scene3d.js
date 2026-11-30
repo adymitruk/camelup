@@ -28,7 +28,80 @@
         { id: 'pharaoh',  name: 'Pharaoh',  icon: '🔱', color: '#f472b6', hex: 0xf472b6 }
       ];
 
+      const CARD_TEX_CACHE = new Map();
+      const DIE_TEX_CACHE = new Map();
+      let CONFETTI_SHARED = null;
+      let COOKIE_SHARED = null;
+
+      function getConfettiShared() {
+        if (CONFETTI_SHARED) return CONFETTI_SHARED;
+        const colors = [0xfbbf24, 0x34d399, 0x38bdf8, 0xf472b6, 0xa855f7, 0xf97316, 0xfef08a, 0x22c55e];
+        const geo = new THREE.BoxGeometry(0.18, 0.03, 0.30);
+        geo.userData = { shared: true };
+        const mats = colors.map((col) => {
+          const m = new THREE.MeshStandardMaterial({
+            color: col,
+            emissive: col,
+            emissiveIntensity: 0.25,
+            roughness: 0.35
+          });
+          m.userData = { shared: true };
+          return m;
+        });
+        CONFETTI_SHARED = { geo, mats };
+        return CONFETTI_SHARED;
+      }
+
+      function getCookieShared() {
+        if (COOKIE_SHARED) return COOKIE_SHARED;
+        const doughMat = new THREE.MeshStandardMaterial({ color: 0xc68642, roughness: 0.85 });
+        const chipMat = new THREE.MeshStandardMaterial({ color: 0x3b1f0e, roughness: 0.5 });
+        const discGeo = new THREE.CylinderGeometry(0.72, 0.76, 0.22, 16);
+        const chipSphereGeo = new THREE.SphereGeometry(0.09, 6, 6);
+        const crumbGeo = new THREE.DodecahedronGeometry(0.18, 0);
+        const chipGeo = new THREE.DodecahedronGeometry(0.10, 0);
+        [doughMat, chipMat, discGeo, chipSphereGeo, crumbGeo, chipGeo].forEach((r) => {
+          r.userData = { shared: true };
+        });
+        COOKIE_SHARED = { doughMat, chipMat, discGeo, chipSphereGeo, crumbGeo, chipGeo };
+        return COOKIE_SHARED;
+      }
+
+      function disposeObject(obj) {
+        if (!obj) return;
+        const mats = new Set();
+        const geos = new Set();
+        obj.traverse((child) => {
+          if (child.geometry && !child.isSprite && !(child.geometry.userData && child.geometry.userData.shared)) {
+            geos.add(child.geometry);
+          }
+          if (child.material) {
+            const list = Array.isArray(child.material) ? child.material : [child.material];
+            list.forEach((m) => {
+              if (m && !(m.userData && m.userData.shared)) mats.add(m);
+            });
+          }
+        });
+        mats.forEach((m) => {
+          if (m.map && !(m.map.userData && m.map.userData.shared)) m.map.dispose();
+          m.dispose();
+        });
+        geos.forEach((g) => g.dispose());
+      }
+
+      function clearGroup(group) {
+        if (!group) return;
+        while (group.children.length) {
+          const ch = group.children[0];
+          group.remove(ch);
+          disposeObject(ch);
+        }
+      }
+
       function makeCardTexture(bgCss, label, sublabel = '') {
+        const key = `${bgCss}|${label}|${sublabel}`;
+        const cached = CARD_TEX_CACHE.get(key);
+        if (cached) return cached;
         const c = document.createElement('canvas');
         c.width = 128; c.height = 176;
         const ctx = c.getContext('2d');
@@ -47,11 +120,16 @@
           ctx.fillText(String(sublabel), 64, 136);
         }
         const tex = new THREE.CanvasTexture(c);
+        tex.userData = { shared: true };
         tex.needsUpdate = true;
+        CARD_TEX_CACHE.set(key, tex);
         return tex;
       }
 
       function makeDieTexture(colorHex, value) {
+        const key = `${colorHex}|${value}`;
+        const cached = DIE_TEX_CACHE.get(key);
+        if (cached) return cached;
         const c = document.createElement('canvas');
         c.width = 64; c.height = 64;
         const ctx = c.getContext('2d');
@@ -65,7 +143,11 @@
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(String(value), 32, 34);
-        return new THREE.CanvasTexture(c);
+        const tex = new THREE.CanvasTexture(c);
+        tex.userData = { shared: true };
+        tex.needsUpdate = true;
+        DIE_TEX_CACHE.set(key, tex);
+        return tex;
       }
 
       function makeNameplateTexture(text, subtext, colorCss, statusColor) {
@@ -284,13 +366,38 @@
             this.scene.fog = new THREE.FogExp2(0x2a1b0e, 0.009);
 
             this.camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 180);
+            const isMobile = window.innerWidth < 768;
             if (window.innerWidth < 640) { this.orbit.radius = 37; this.orbit.phi = 0.80; }
-            this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-            this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+            this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: isMobile ? 'default' : 'high-performance' });
+            this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobile ? 1.5 : 2));
             this.renderer.setSize(window.innerWidth, window.innerHeight);
             this.renderer.shadowMap.enabled = true;
             this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
             container.appendChild(this.renderer.domElement);
+
+            // Guard against mobile GPU WebGL context loss (prevents permanent black screen!)
+            this.contextLost = false;
+            this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
+              e.preventDefault();
+              this.contextLost = true;
+              this.clearFlights();
+            }, false);
+            this.renderer.domElement.addEventListener('webglcontextrestored', () => {
+              this.contextLost = false;
+              CARD_TEX_CACHE.forEach((t) => { t.needsUpdate = true; });
+              DIE_TEX_CACHE.forEach((t) => { t.needsUpdate = true; });
+              if (this.scene) {
+                this.scene.traverse((child) => {
+                  if (!child.material) return;
+                  const list = Array.isArray(child.material) ? child.material : [child.material];
+                  list.forEach((m) => {
+                    if (m && m.map) m.map.needsUpdate = true;
+                  });
+                });
+              }
+              this.onResize();
+              if (this.onContextRestored) this.onContextRestored();
+            }, false);
 
             this.raycaster = new THREE.Raycaster();
             this.pointer = new THREE.Vector2();
@@ -302,8 +409,9 @@
             const sun = new THREE.DirectionalLight(0xffd28a, 1.35);
             sun.position.set(18, 28, 16);
             sun.castShadow = true;
-            sun.shadow.mapSize.width = 2048;
-            sun.shadow.mapSize.height = 2048;
+            const shadowRes = isMobile ? 1024 : 2048;
+            sun.shadow.mapSize.width = shadowRes;
+            sun.shadow.mapSize.height = shadowRes;
             sun.shadow.camera.near = 5;
             sun.shadow.camera.far = 80;
             const d = 20;
@@ -583,7 +691,7 @@
         syncLegBetStacks(legTiles) {
           if (!this.ready && !Object.keys(this.legStackMeshes).length) return;
           Object.entries(this.legStackMeshes).forEach(([camelId, slot]) => {
-            while (slot.cardsGroup.children.length) slot.cardsGroup.remove(slot.cardsGroup.children[0]);
+            clearGroup(slot.cardsGroup);
             const pile = (legTiles && legTiles[camelId]) || [];
             const count = pile.length;
             if (!count) return;
@@ -606,7 +714,7 @@
         syncFinishPiles(winnerCount, loserCount) {
           const fill = (slot, count, bgCss) => {
             if (!slot) return;
-            while (slot.pile.children.length) slot.pile.remove(slot.pile.children[0]);
+            clearGroup(slot.pile);
             const cardMat = new THREE.MeshStandardMaterial({ color: slot.colorHex, roughness: 0.45, metalness: 0.15 });
             for (let i = 0; i < Math.min(count, 15); i++) {
               const card = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.05, 1.12), cardMat);
@@ -899,7 +1007,9 @@
           Object.keys(this.playerStations).forEach((k) => {
             const seat = Number(k);
             if (!activeSeats.has(seat)) {
-              this.scene.remove(this.playerStations[seat].group);
+              const oldGroup = this.playerStations[seat].group;
+              this.scene.remove(oldGroup);
+              disposeObject(oldGroup);
               delete this.playerStations[seat];
             }
           });
@@ -925,7 +1035,10 @@
 
             let st = this.playerStations[seat];
             if (!st || st.isAI !== !!p.isAI) {
-              if (st) this.scene.remove(st.group);
+              if (st) {
+                this.scene.remove(st.group);
+                disposeObject(st.group);
+              }
               const group = new THREE.Group();
 
               // Coloured octagonal pedestal
@@ -1059,7 +1172,7 @@
             });
             if (st.lastTraySig !== traySig) {
               st.lastTraySig = traySig;
-              while (st.trayContents.children.length) st.trayContents.remove(st.trayContents.children[0]);
+              clearGroup(st.trayContents);
 
               // 1) Physical 3D Gold Coin stacks (left side of tray, x = -1.15..-0.75)
               const coinMat = new THREE.MeshStandardMaterial({ color: 0xfbbf24, roughness: 0.25, metalness: 0.75 });
@@ -1265,7 +1378,10 @@
 
         syncDesertTiles(desertTiles, players) {
           if (!this.ready) return;
-          Object.values(this.tileMeshes).forEach(m => this.scene.remove(m));
+          Object.values(this.tileMeshes).forEach((m) => {
+            this.scene.remove(m);
+            disposeObject(m);
+          });
           this.tileMeshes = {};
 
           Object.entries(desertTiles || {}).forEach(([spaceKey, tile]) => {
@@ -1387,19 +1503,28 @@
           while (this.flights.length) {
             const f = this.flights.pop();
             this.scene.remove(f.mesh);
+            disposeObject(f.mesh);
             if (f.resolve) f.resolve();
           }
           while (this.pulseRings.length) {
-            this.scene.remove(this.pulseRings.pop().mesh);
+            const m = this.pulseRings.pop().mesh;
+            this.scene.remove(m);
+            disposeObject(m);
           }
           while (this.scoringMeshes.length) {
-            this.scene.remove(this.scoringMeshes.pop());
+            const m = this.scoringMeshes.pop();
+            this.scene.remove(m);
+            disposeObject(m);
           }
           while (this.particles.length) {
-            this.scene.remove(this.particles.pop().mesh);
+            const m = this.particles.pop().mesh;
+            this.scene.remove(m);
+            disposeObject(m);
           }
           while (this.floatingBadges && this.floatingBadges.length) {
-            this.scene.remove(this.floatingBadges.pop().sprite);
+            const sp = this.floatingBadges.pop().sprite;
+            this.scene.remove(sp);
+            disposeObject(sp);
           }
           // Ensure no player figurine was left hidden if a scoring spotlight was interrupted
           Object.values(this.playerStations).forEach((st) => {
@@ -1414,7 +1539,10 @@
 
         clearRolledDice() {
           if (!this.ready) return;
-          this.rolledDiceMeshes.forEach(m => this.scene.remove(m));
+          this.rolledDiceMeshes.forEach((m) => {
+            this.scene.remove(m);
+            disposeObject(m);
+          });
           this.rolledDiceMeshes = [];
         },
 
@@ -1454,11 +1582,16 @@
            PROMISE-BASED 3D ANIMATIONS FOR EVERY ACTION
            =================================================================== */
         spawnFlight(mesh, fromVec, toVec, { arcH = 2.6, dur = 0.48, spin = true, removeOnEnd = true } = {}) {
-          if (!this.ready) return Promise.resolve();
-          if (document.hidden) {
+          if (!this.ready) {
+            if (removeOnEnd) disposeObject(mesh);
+            return Promise.resolve();
+          }
+          if (document.hidden || this.contextLost) {
             if (!removeOnEnd) {
               mesh.position.copy(toVec);
               this.scene.add(mesh);
+            } else {
+              disposeObject(mesh);
             }
             return Promise.resolve();
           }
@@ -1749,16 +1882,10 @@
 
         /* Vibrant 3D confetti fountain shooting UPWARD for positive scores! */
         spawnConfettiBurst(origin, count = 42) {
-          if (!this.ready || document.hidden) return;
-          const colors = [0xfbbf24, 0x34d399, 0x38bdf8, 0xf472b6, 0xa855f7, 0xf97316, 0xfef08a, 0x22c55e];
-          const geo = new THREE.BoxGeometry(0.18, 0.03, 0.30);
+          if (!this.ready || document.hidden || this.contextLost) return;
+          const { geo, mats } = getConfettiShared();
           for (let i = 0; i < count; i++) {
-            const mat = new THREE.MeshStandardMaterial({
-              color: colors[i % colors.length],
-              emissive: colors[i % colors.length],
-              emissiveIntensity: 0.25,
-              roughness: 0.35
-            });
+            const mat = mats[i % mats.length];
             const m = new THREE.Mesh(geo, mat);
             m.position.copy(origin).add(new THREE.Vector3(
               (Math.random() - 0.5) * 1.4,
@@ -1786,19 +1913,18 @@
 
         /* 3D crumbling chocolate-chip cookie animation for negative scores! */
         async spawnCrumblingCookie(origin) {
-          if (!this.ready || document.hidden) return;
+          if (!this.ready || document.hidden || this.contextLost) return;
           const gen = this.animGen;
           // Show whole chocolate-chip cookie briefly, wobble/crack, then shatter into tumbling crumbs!
+          const { doughMat, chipMat, discGeo, chipSphereGeo, crumbGeo, chipGeo } = getCookieShared();
           const cookieGroup = new THREE.Group();
-          const doughMat = new THREE.MeshStandardMaterial({ color: 0xc68642, roughness: 0.85 });
-          const chipMat = new THREE.MeshStandardMaterial({ color: 0x3b1f0e, roughness: 0.5 });
-          const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.72, 0.76, 0.22, 16), doughMat);
+          const disc = new THREE.Mesh(discGeo, doughMat);
           disc.rotation.x = Math.PI / 2;
           cookieGroup.add(disc);
           // Chocolate chips embedded on both faces
           const chipOffsets = [[-0.28, 0.18], [0.22, 0.28], [0.02, -0.05], [-0.25, -0.26], [0.30, -0.18], [0.05, 0.38]];
           chipOffsets.forEach(([cx, cy]) => {
-            const chip = new THREE.Mesh(new THREE.SphereGeometry(0.09, 6, 6), chipMat);
+            const chip = new THREE.Mesh(chipSphereGeo, chipMat);
             chip.position.set(cx, cy, 0.10);
             cookieGroup.add(chip);
           });
@@ -1811,7 +1937,7 @@
           await new Promise((resolve) => {
             const step = () => {
               const dt = (performance.now() - t0) / 220;
-              if (dt >= 1 || !this.ready || gen !== this.animGen) { resolve(); return; }
+              if (dt >= 1 || !this.ready || this.contextLost || gen !== this.animGen) { resolve(); return; }
               cookieGroup.position.x = origin.x + Math.sin(dt * 36) * 0.12;
               cookieGroup.rotation.z = Math.sin(dt * 28) * 0.22;
               requestAnimationFrame(step);
@@ -1821,12 +1947,11 @@
 
           // Remove intact cookie & burst into crumbling dough chunks + chocolate chips!
           this.scene.remove(cookieGroup);
+          disposeObject(cookieGroup);
           const sIdx = this.scoringMeshes.indexOf(cookieGroup);
           if (sIdx !== -1) this.scoringMeshes.splice(sIdx, 1);
-          if (gen !== this.animGen || !this.ready) return;
+          if (gen !== this.animGen || !this.ready || this.contextLost) return;
 
-          const crumbGeo = new THREE.DodecahedronGeometry(0.18, 0);
-          const chipGeo = new THREE.DodecahedronGeometry(0.10, 0);
           for (let i = 0; i < 28; i++) {
             const isChip = i % 4 === 0;
             const m = new THREE.Mesh(isChip ? chipGeo : crumbGeo, isChip ? chipMat : doughMat);
@@ -1865,7 +1990,7 @@
          * 5) Next player! */
         async animateLegScoringBreakdown(breakdown, players, { onPlayerStart, onPlayerLanded, onPieceReturned, playPositive, playNegative } = {}) {
           const gen = this.animGen;
-          if (!this.ready || !breakdown || !breakdown.length || document.hidden) {
+          if (!this.ready || !breakdown || !breakdown.length || document.hidden || this.contextLost) {
             for (const b of (breakdown || [])) {
               if (onPlayerStart) onPlayerStart(b);
               if (onPlayerLanded) onPlayerLanded(b);
@@ -2098,6 +2223,7 @@
             // Clear badges before player floats back
             activeBadges.forEach((sp) => {
               this.scene.remove(sp);
+              disposeObject(sp);
               const idx = this.scoringMeshes.indexOf(sp);
               if (idx !== -1) this.scoringMeshes.splice(idx, 1);
             });
@@ -2132,11 +2258,13 @@
                     const topChild = ep.mesh.children[ep.mesh.children.length - 1];
                     topChild.getWorldPosition(launchPos);
                     ep.mesh.remove(topChild);
+                    disposeObject(topChild);
                   }
                   if (k === count - 1) {
                     const idx = this.scoringMeshes.indexOf(ep.mesh);
                     if (idx !== -1) this.scoringMeshes.splice(idx, 1);
                     this.scene.remove(ep.mesh);
+                    disposeObject(ep.mesh);
                   }
                   const visCount = this.ticketStack ? this.ticketStack.children.filter((c) => c.visible).length : 0;
                   const landPos = new THREE.Vector3(
@@ -2195,7 +2323,7 @@
          * 5) Next finish bet card! */
         async animateFinalScoringBreakdown(breakdown, players, { onCardStart, onCardLanded, onCardReturned, playPositive, playNegative } = {}) {
           const gen = this.animGen;
-          if (!this.ready || !breakdown || !breakdown.length || document.hidden) {
+          if (!this.ready || !breakdown || !breakdown.length || document.hidden || this.contextLost) {
             for (const b of (breakdown || [])) {
               if (onCardStart) onCardStart(b);
               if (onCardLanded) onCardLanded(b);
@@ -2305,6 +2433,7 @@
             // Clear badges
             [cardBadge, nameBadge].forEach((sp) => {
               this.scene.remove(sp);
+              disposeObject(sp);
               const idx = this.scoringMeshes.indexOf(sp);
               if (idx !== -1) this.scoringMeshes.splice(idx, 1);
             });
@@ -2676,6 +2805,7 @@
             pr.mesh.material.opacity = 1 - u;
             if (u >= 1) {
               this.scene.remove(pr.mesh);
+              disposeObject(pr.mesh);
               this.pulseRings.splice(i, 1);
             }
           }
@@ -2697,6 +2827,7 @@
             if (fade < 0.25) pt.mesh.scale.multiplyScalar(0.92);
             if (pt.t >= pt.dur || pt.mesh.position.y < -0.5) {
               this.scene.remove(pt.mesh);
+              disposeObject(pt.mesh);
               this.particles.splice(i, 1);
             }
           }
@@ -2711,6 +2842,7 @@
             fb.sprite.material.opacity = u < 0.68 ? 1 : Math.max(0, 1 - (u - 0.68) / 0.32);
             if (u >= 1) {
               this.scene.remove(fb.sprite);
+              disposeObject(fb.sprite);
               this.floatingBadges.splice(i, 1);
             }
           }
@@ -2728,7 +2860,10 @@
               f.mesh.rotation.y = (1 - ease) * Math.PI * 2;
             }
             if (u >= 1) {
-              if (f.removeOnEnd) this.scene.remove(f.mesh);
+              if (f.removeOnEnd) {
+                this.scene.remove(f.mesh);
+                disposeObject(f.mesh);
+              }
               this.flights.splice(i, 1);
               f.resolve();
             }
@@ -2849,6 +2984,10 @@
             m.rotation.y += diff * 0.16;
           });
 
-          this.renderer.render(this.scene, this.camera);
+          if (!this.contextLost) {
+            try {
+              this.renderer.render(this.scene, this.camera);
+            } catch (_) {}
+          }
         }
       };

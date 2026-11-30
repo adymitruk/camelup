@@ -406,6 +406,15 @@
           SoundFX.playTile(hit && hit.type === 'oasis', 'hit');
           setTimeout(() => SoundFX.playCoin(), 220);
         };
+        Scene3D.onContextRestored = () => {
+          if (State.replay && State.replay.active && State.replay.lastState) {
+            syncVisualMirror(State.replay.lastState, { instantCamels: true });
+          } else if (State.view && State.view.state) {
+            snapSceneToState(State.view.state, State.view);
+            renderHud(State.view.state, State.view);
+            updateActionButtons();
+          }
+        };
         animate(0);
         bindUI();
         $('player-name-input').value = localStorage.getItem('camelup_v2_name') || 'Explorer';

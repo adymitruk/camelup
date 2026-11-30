@@ -253,17 +253,24 @@ pub fn parse_cookies(header: &str) -> HashMap<String, Vec<String>> {
 }
 
 pub fn cookie_value_any(header: &str, names: &[&str]) -> Option<String> {
+    cookie_values_any(header, names).into_iter().last()
+}
+
+/// Returns all non-empty values matching any of `names`, preserving header order
+/// (per RFC 6265, more specific cookie paths appear earlier).
+pub fn cookie_values_any(header: &str, names: &[&str]) -> Vec<String> {
     let map = parse_cookies(header);
+    let mut out = Vec::new();
     for name in names {
         if let Some(vals) = map.get(*name) {
-            if let Some(last) = vals.last() {
-                if !last.is_empty() {
-                    return Some(last.clone());
+            for v in vals {
+                if !v.is_empty() {
+                    out.push(v.clone());
                 }
             }
         }
     }
-    None
+    out
 }
 
 pub fn format_set_cookie(name: &str, value: &str, max_age_sec: u64, secure: bool) -> String {

@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, Notify};
 
 use crate::auth::{
-    check_password, cookie_value_any, format_set_cookie, is_configured, new_share_token, now_ms,
+    check_password, cookie_values_any, format_set_cookie, is_configured, new_share_token, now_ms,
     password_fingerprint, random_hex, set_password, sign_cookie, verify_cookie, AdminCookiePayload,
     LoginRateLimiter, PlayerCookiePayload, ADMIN_COOKIE, LEGACY_ADMIN_COOKIE, LEGACY_PLAYER_COOKIE,
     MIN_PASSWORD_LENGTH, PLAYER_COOKIE,
@@ -158,30 +158,33 @@ impl AppState {
 
     fn player_session(&self, headers: &HeaderMap) -> Option<PlayerCookiePayload> {
         let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
-        let raw = cookie_value_any(cookie_hdr, &[PLAYER_COOKIE, LEGACY_PLAYER_COOKIE])?;
-        let (payload, _) = verify_cookie::<PlayerCookiePayload>(
-            &self.secret,
-            &raw,
-            Some(PLAYER_COOKIE_MAX_AGE_MS),
-        )?;
-        Some(payload)
+        for raw in cookie_values_any(cookie_hdr, &[PLAYER_COOKIE, LEGACY_PLAYER_COOKIE]) {
+            if let Some((payload, _)) = verify_cookie::<PlayerCookiePayload>(
+                &self.secret,
+                &raw,
+                Some(PLAYER_COOKIE_MAX_AGE_MS),
+            ) {
+                return Some(payload);
+            }
+        }
+        None
     }
 
     fn admin_session(&self, headers: &HeaderMap) -> Option<AdminCookiePayload> {
         let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
-        let raw = cookie_value_any(cookie_hdr, &[ADMIN_COOKIE, LEGACY_ADMIN_COOKIE])?;
-        let (payload, _) = verify_cookie::<AdminCookiePayload>(
-            &self.secret,
-            &raw,
-            Some(ADMIN_COOKIE_MAX_AGE_MS),
-        )?;
-        if !payload.admin {
-            return None;
+        let expected_pwf = password_fingerprint(&self.password_file);
+        for raw in cookie_values_any(cookie_hdr, &[ADMIN_COOKIE, LEGACY_ADMIN_COOKIE]) {
+            if let Some((payload, _)) = verify_cookie::<AdminCookiePayload>(
+                &self.secret,
+                &raw,
+                Some(ADMIN_COOKIE_MAX_AGE_MS),
+            ) {
+                if payload.admin && payload.pwf == expected_pwf {
+                    return Some(payload);
+                }
+            }
         }
-        if payload.pwf != password_fingerprint(&self.password_file) {
-            return None;
-        }
-        Some(payload)
+        None
     }
 
     fn is_revoked_session(&self, sess: &PlayerCookiePayload, table_id: Option<&str>) -> bool {

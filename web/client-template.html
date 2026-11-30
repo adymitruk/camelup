@@ -213,6 +213,7 @@
 
       <!-- Right: Icon Controls -->
       <div class="desert-panel rounded-2xl px-2 py-1 flex items-center gap-1">
+        <button id="btn-hud-pause" type="button" title="Pause / Resume Game (single-player only)" class="hidden px-2 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-xs font-semibold">⏸️ Pause</button>
         <button id="btn-hud-qr" type="button" title="Show Large QR Code" class="px-2 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 text-xs font-semibold">📱 QR</button>
         <button id="btn-cam-reset" type="button" title="Reset Camera" class="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-xs">🎥</button>
         <button id="btn-sound-toggle" type="button" title="Toggle Sound" class="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-xs">🔊</button>
@@ -296,6 +297,7 @@
         <span id="turn-indicator-dot" class="w-2 h-2 rounded-full bg-amber-400"></span>
         <span id="turn-banner-text">Waiting…</span>
         <span id="turn-timer" class="font-mono text-[11px] text-amber-300"></span>
+        <button id="btn-banner-resume" type="button" class="hidden px-2 py-0.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-stone-950 font-bold text-[11px]">▶ Resume</button>
       </div>
 
       <!-- Inline Single-Row Action Tray (replaces ALL center action dialog boxes!) -->

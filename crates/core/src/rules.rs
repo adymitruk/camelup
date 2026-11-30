@@ -652,6 +652,7 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
             state.race_finished = false;
             state.winner_camel_id = None;
             state.game_over = false;
+            state.paused = false;
             state.final_standings = None;
             state.leg_results.clear();
             state.last_outcome_lines.clear();
@@ -1252,6 +1253,7 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
             }
             state.game_over = true;
             state.race_finished = true;
+            state.paused = false;
             state.phase = Phase::Finished;
             let top_rank: Vec<&FinalStanding> = final_standings
                 .iter()
@@ -1281,6 +1283,7 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
             state.players.clear();
             state.game_over = false;
             state.race_finished = false;
+            state.paused = false;
             state.final_standings = None;
             state.leg_results.clear();
             state.last_outcome_lines.clear();
@@ -1293,6 +1296,26 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
             state.rolled_dice_history.clear();
             reset_leg_fields(&mut state);
             push_log(&mut state, "Table reopened for a new round.".to_string());
+        }
+
+        "GAME_PAUSED" => {
+            state.paused = true;
+            let who = p
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Player");
+            push_log(&mut state, format!("⏸️ {who} paused the game."));
+        }
+
+        "GAME_RESUMED" => {
+            state.paused = false;
+            let who = p
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Player");
+            push_log(&mut state, format!("▶️ {who} resumed the game."));
         }
 
         _ => {}
@@ -1560,6 +1583,9 @@ pub fn validate_action(state: &State, action: &Action, pid: &str) -> Result<(), 
     }
     if state.game_over || state.race_finished {
         return Err("The race is over.".to_string());
+    }
+    if state.paused {
+        return Err("The game is paused. Resume to take your turn.".to_string());
     }
     let Some(player) = current_player(state) else {
         return Err("No current player.".to_string());

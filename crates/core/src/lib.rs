@@ -594,6 +594,8 @@ pub struct State {
     #[serde(default)]
     pub game_over: bool,
     #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
     pub final_standings: Option<Vec<FinalStanding>>,
     #[serde(default)]
     pub leg_results: Vec<LegResult>,
@@ -681,6 +683,7 @@ impl State {
             race_finished: false,
             winner_camel_id: None,
             game_over: false,
+            paused: false,
             final_standings: None,
             leg_results: Vec::new(),
             last_outcome_lines: Vec::new(),

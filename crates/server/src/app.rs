@@ -450,7 +450,7 @@ impl AppState {
         let Some(d) = self.store.load(table_id) else {
             return false;
         };
-        if d.state.phase != Phase::Playing || d.state.game_over {
+        if d.state.phase != Phase::Playing || d.state.game_over || d.state.paused {
             return false;
         }
         let Some(cur) = current_player(&d.state).cloned() else {
@@ -513,7 +513,7 @@ impl AppState {
         let Some(d) = self.store.load(table_id) else {
             return false;
         };
-        if d.state.phase != Phase::Playing || d.state.game_over {
+        if d.state.phase != Phase::Playing || d.state.game_over || d.state.paused {
             return false;
         }
         let Some(cur) = current_player(&d.state).cloned() else {
@@ -581,12 +581,20 @@ impl AppState {
             .unwrap_or_default();
         let cur = current_player(st);
         let token_active = is_token_active(st).is_ok();
-        let turn_deadline = if st.phase == Phase::Playing && st.turn_timeout_sec > 0 {
+        let turn_deadline = if st.phase == Phase::Playing && !st.paused && st.turn_timeout_sec > 0 {
             let base = if d.last_ts > 0 { d.last_ts } else { now_ms() };
             Some(base + (st.turn_timeout_sec as u64) * 1000)
         } else {
             None
         };
+        let human_players: Vec<_> = st.players.iter().filter(|p| !p.is_ai).collect();
+        let can_pause = st.phase == Phase::Playing
+            && !st.game_over
+            && !st.race_finished
+            && human_players.len() == 1
+            && (is_admin
+                || is_host(st, sid)
+                || sid == Some(human_players[0].sid.as_str()));
 
         let recent_events: Vec<Value> = d
             .recent_events
@@ -656,6 +664,8 @@ impl AppState {
             "tokenExpiresAt": st.token_expires_at,
             "tokenRevoked": st.token_revoked,
             "tokenActive": token_active,
+            "paused": st.paused,
+            "canPause": can_pause,
             "turnDeadline": turn_deadline,
             "state": st,
             "recentEvents": recent_events,
@@ -750,6 +760,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/stream", get(stream_events))
         .route("/api/start", post(start_game))
         .route("/api/action", post(submit_action))
+        .route("/api/pause", post(toggle_pause))
         .route("/api/reset", post(reset_round))
         .route("/api/game/events", get(get_game_events))
         .route("/api/admin/status", get(admin_status))
@@ -1931,6 +1942,85 @@ async fn submit_action(
         ),
         Err((status, err)) => json_resp(status, json!({ "error": err, "seq": d.seq })),
     }
+}
+
+async fn toggle_pause(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Not seated at a table." }),
+        );
+    };
+    if let Some(ref s) = sess {
+        if !admin && app.is_revoked_session(s, Some(&table_id)) {
+            return json_resp(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "Your access to this table was revoked." }),
+            );
+        }
+        app.touch(&table_id, &s.sid);
+    }
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    if d.state.phase != Phase::Playing || d.state.game_over || d.state.race_finished {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "Pause is only available while a race is in progress." }),
+        );
+    }
+    let human_players: Vec<_> = d.state.players.iter().filter(|p| !p.is_ai).collect();
+    if human_players.len() != 1 {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "Pause is only available when there is only 1 human player." }),
+        );
+    }
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    let is_solo_human = sid == Some(human_players[0].sid.as_str());
+    if !admin && !is_host(&d.state, sid) && !is_solo_human {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Only the player or host can pause this table." }),
+        );
+    }
+
+    let desired = body
+        .get("paused")
+        .and_then(Value::as_bool)
+        .unwrap_or(!d.state.paused);
+    if desired != d.state.paused {
+        let actor_name = if is_solo_human {
+            human_players[0].name.clone()
+        } else {
+            "Host".to_string()
+        };
+        let ev_type = if desired { "GAME_PAUSED" } else { "GAME_RESUMED" };
+        let _ = app.append(
+            &table_id,
+            GameEvent::new(ev_type, json!({ "name": actor_name })),
+            sid.unwrap_or("admin"),
+        );
+    }
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
 }
 
 async fn reset_round(

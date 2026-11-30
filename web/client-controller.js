@@ -390,7 +390,7 @@
       }
 
       function isMyTurn(st) {
-        if (!State.view || st.phase !== 'playing' || st.gameOver) return false;
+        if (!State.view || st.phase !== 'playing' || st.gameOver || st.paused) return false;
         const cur = st.players[st.currentPlayerIdx];
         return !!(cur && State.view.you.sid && cur.sid === State.view.you.sid);
       }
@@ -1692,8 +1692,28 @@
         const cur = st.players[st.currentPlayerIdx];
         const banner = $('turn-banner-text');
         const dot = $('turn-indicator-dot');
+        const pauseBtn = $('btn-hud-pause');
+        const resumeBannerBtn = $('btn-banner-resume');
+        const isPaused = !!st.paused;
+        const canPause = !!view.canPause;
+        if (pauseBtn) {
+          pauseBtn.classList.toggle('hidden', !canPause);
+          if (isPaused) {
+            pauseBtn.textContent = '▶️ Resume';
+            pauseBtn.className = 'px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-stone-950 text-xs font-bold shadow';
+          } else {
+            pauseBtn.textContent = '⏸️ Pause';
+            pauseBtn.className = 'px-2 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-xs font-semibold';
+          }
+        }
+        if (resumeBannerBtn) {
+          resumeBannerBtn.classList.toggle('hidden', !(isPaused && canPause));
+        }
         if (State.setupAnimating) {
           dot.style.backgroundColor = '#fbbf24';
+        } else if (isPaused && st.phase === 'playing') {
+          banner.textContent = '⏸️ Game Paused — timer & bots on hold';
+          dot.style.backgroundColor = '#38bdf8';
         } else if (view.you && view.you.spectating) {
           banner.textContent = `👁️ Spectating — ${cur ? `${cur.name}'s turn` : 'race ended'}`;
           dot.style.backgroundColor = '#38bdf8';
@@ -2593,6 +2613,21 @@
         $('base-open-admin-btn').addEventListener('click', openAdmin);
         $('open-admin-from-gate').addEventListener('click', openAdmin);
         $('btn-hud-admin').addEventListener('click', openAdmin);
+        const togglePause = async () => {
+          if (!State.tableId || State.busy) return;
+          State.busy = true;
+          try {
+            const view = await api('api/pause', { method: 'POST', body: { tableId: State.tableId } });
+            render(view);
+          } catch (err) {
+            showToast(err.message, 'error');
+          } finally {
+            State.busy = false;
+            updateActionButtons();
+          }
+        };
+        if ($('btn-hud-pause')) $('btn-hud-pause').addEventListener('click', togglePause);
+        if ($('btn-banner-resume')) $('btn-banner-resume').addEventListener('click', togglePause);
         $('postgame-admin-btn').addEventListener('click', openAdmin);
         $('postgame-new-round-btn').addEventListener('click', async () => {
           try {
@@ -2787,7 +2822,7 @@
         const v = State.view;
         const el = $('turn-timer');
         if (!el) return;
-        if (!v || v.phase !== 'playing' || !v.turnDeadline) { el.textContent = ''; return; }
+        if (!v || v.phase !== 'playing' || !v.turnDeadline || (v.state && v.state.paused)) { el.textContent = ''; return; }
         const left = Math.max(0, Math.ceil((v.turnDeadline - Date.now()) / 1000));
         el.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
       }

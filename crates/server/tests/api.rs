@@ -250,7 +250,99 @@ async fn full_admin_lobby_play_replay_lifecycle() {
     let verified_count = h.store.verify_chain(&table_id).unwrap();
     assert_eq!(verified_count, after_bet["seq"].as_u64().unwrap());
 
-    // 11. Admin password change invalidates old admin cookie & prunes redundant audit record
+    // 11. Multi-human game (Adam + Alex + 1 AI) MUST reject pause (canPause = false, 409)
+    assert_eq!(after_bet["canPause"], false);
+    let (st, _, _) = h
+        .req(
+            Method::POST,
+            "/api/pause",
+            Some(&host_cookie),
+            Some(json!({ "tableId": table_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 12. Single-human game (1 human + 2 AI) CAN pause & resume
+    let (st, solo_cookies, solo_created) = h
+        .req(
+            Method::POST,
+            "/api/admin/games",
+            Some(&admin_cookie),
+            Some(json!({
+                "label": "Solo Pause Test",
+                "name": "Adam",
+                "seats": 3,
+                "robots": 2,
+                "ttlHours": 24,
+                "turnTimeoutSec": 45
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let solo_tid = solo_created["tableId"].as_str().unwrap().to_string();
+    let solo_cookie = solo_cookies.join("; ");
+
+    let (st, _, solo_started) = h
+        .req(
+            Method::POST,
+            "/api/start",
+            Some(&solo_cookie),
+            Some(json!({ "tableId": solo_tid })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(solo_started["canPause"], true);
+    assert_eq!(solo_started["paused"], false);
+    assert!(solo_started["turnDeadline"].is_u64());
+
+    // Pause -> paused=true, turnDeadline=null, actions rejected!
+    let (st, _, paused_view) = h
+        .req(
+            Method::POST,
+            "/api/pause",
+            Some(&solo_cookie),
+            Some(json!({ "tableId": solo_tid })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(paused_view["paused"], true);
+    assert_eq!(paused_view["state"]["paused"], true);
+    assert!(paused_view["turnDeadline"].is_null());
+
+    let (st, _, _) = h
+        .req(
+            Method::POST,
+            "/api/action",
+            Some(&solo_cookie),
+            Some(json!({ "tableId": solo_tid, "action": { "type": "SHAKE" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Resume -> paused=false, turnDeadline restored, actions succeed!
+    let (st, _, resumed_view) = h
+        .req(
+            Method::POST,
+            "/api/pause",
+            Some(&solo_cookie),
+            Some(json!({ "tableId": solo_tid })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resumed_view["paused"], false);
+    assert!(resumed_view["turnDeadline"].is_u64());
+
+    let (st, _, _) = h
+        .req(
+            Method::POST,
+            "/api/action",
+            Some(&solo_cookie),
+            Some(json!({ "tableId": solo_tid, "action": { "type": "SHAKE" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 13. Admin password change invalidates old admin cookie & prunes redundant audit record
     let (st, new_admin_cookies, _) = h
         .req(
             Method::POST,
@@ -276,5 +368,5 @@ async fn full_admin_lobby_play_replay_lifecycle() {
         .req(Method::GET, "/api/admin/games", Some(&new_admin_cookie), None)
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(games["games"].as_array().unwrap().len(), 1);
+    assert_eq!(games["games"].as_array().unwrap().len(), 2);
 }

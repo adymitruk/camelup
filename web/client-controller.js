@@ -399,7 +399,22 @@
       /* ===================================================================
          BOOT, ENTRY, CHARACTER PICKER POP-UP, LOBBY
          =================================================================== */
+      function applyTheme(themeId, { persist = true } = {}) {
+        const next = SCENE_THEMES[themeId] ? themeId : 'desert';
+        if (persist) {
+          try { localStorage.setItem('camelup_theme', next); } catch {}
+        }
+        ['theme-select-gate', 'theme-select-hud', 'theme-select-replay'].forEach((id) => {
+          const el = $(id);
+          if (el && el.value !== next) el.value = next;
+        });
+        Scene3D.setTheme(next);
+      }
+
       async function boot() {
+        let savedTheme = 'desert';
+        try { savedTheme = localStorage.getItem('camelup_theme') || 'desert'; } catch {}
+        applyTheme(savedTheme, { persist: false });
         Scene3D.init();
         Scene3D.onBoardClick = handleBoardClick;
         Scene3D.onHop = () => SoundFX.playHop();
@@ -2832,6 +2847,12 @@
         $('close-rules-btn').addEventListener('click', () => {
           $('rules-drawer').classList.add('hidden');
           $('rules-drawer').classList.remove('flex');
+        });
+
+        // Per-player live 3D theme switcher (available in gate/lobby, gameplay HUD, and 3D history)
+        ['theme-select-gate', 'theme-select-hud', 'theme-select-replay'].forEach((id) => {
+          const el = $(id);
+          if (el) el.addEventListener('change', (e) => applyTheme(e.target.value));
         });
 
         $('btn-cam-reset').addEventListener('click', () => Scene3D.resetCamera());

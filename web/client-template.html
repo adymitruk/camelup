@@ -77,6 +77,13 @@
           <span id="conn-status">Connecting…</span>
         </span>
         <div class="flex items-center gap-1.5">
+          <select id="theme-select-gate" title="Choose 3D Theme" aria-label="Choose 3D Theme" class="px-2 py-1.5 rounded-xl text-xs font-semibold bg-stone-900/90 hover:bg-stone-800 text-amber-200 border border-amber-500/30 cursor-pointer">
+            <option value="desert">🏜️ Desert</option>
+            <option value="aztec">🐍 Aztec Jungle</option>
+            <option value="nyc">🐀 New York</option>
+            <option value="forest">🐿️ Forest</option>
+            <option value="sea">🦭 Under the Sea</option>
+          </select>
           <button id="toggle-peek-btn" type="button" class="hidden px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-stone-800/80 hover:bg-stone-700 text-amber-200 border border-amber-500/25">👁 Board</button>
           <button id="open-admin-from-gate" type="button" class="px-3 py-1.5 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-400/30 transition flex items-center gap-1.5 cursor-pointer">
             <span>🔐</span> Admin
@@ -213,6 +220,13 @@
 
       <!-- Right: Icon Controls -->
       <div class="desert-panel rounded-2xl px-2 py-1 flex items-center gap-1">
+        <select id="theme-select-hud" title="Choose 3D Theme" aria-label="Choose 3D Theme" class="px-2 py-1.5 rounded-lg bg-stone-900/90 hover:bg-stone-800 border border-amber-500/30 text-amber-200 text-xs font-semibold cursor-pointer">
+          <option value="desert">🏜️ Desert</option>
+          <option value="aztec">🐍 Aztec Jungle</option>
+          <option value="nyc">🐀 New York</option>
+          <option value="forest">🐿️ Forest</option>
+          <option value="sea">🦭 Under the Sea</option>
+        </select>
         <button id="btn-hud-pause" type="button" title="Pause / Resume Game (single-player only)" class="hidden px-2 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-xs font-semibold">⏸️ Pause</button>
         <button id="btn-hud-qr" type="button" title="Show Large QR Code" class="px-2 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 text-xs font-semibold">📱 QR</button>
         <button id="btn-cam-reset" type="button" title="Reset Camera" class="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-xs">🎥</button>
@@ -353,6 +367,13 @@
       </div>
 
       <div class="desert-panel rounded-2xl px-2 py-1.5 flex items-center gap-1.5">
+        <select id="theme-select-replay" title="Choose 3D Theme" aria-label="Choose 3D Theme" class="px-2 py-1.5 rounded-lg bg-stone-900/90 hover:bg-stone-800 border border-amber-500/30 text-amber-200 text-xs font-semibold cursor-pointer">
+          <option value="desert">🏜️ Desert</option>
+          <option value="aztec">🐍 Aztec Jungle</option>
+          <option value="nyc">🐀 New York</option>
+          <option value="forest">🐿️ Forest</option>
+          <option value="sea">🦭 Under the Sea</option>
+        </select>
         <button id="replay-cam-reset" type="button" title="Reset Camera" class="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-xs">🎥</button>
         <button id="replay-sound-toggle" type="button" title="Toggle Sound" class="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-xs">🔊</button>
         <button id="replay-toggle-info" type="button" class="px-2.5 py-1.5 rounded-xl bg-stone-800 hover:bg-stone-700 text-amber-200 text-xs font-semibold">📋 Event</button>

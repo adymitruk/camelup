@@ -28,6 +28,69 @@
         { id: 'pharaoh',  name: 'Pharaoh',  icon: '🔱', color: '#f472b6', hex: 0xf472b6 }
       ];
 
+      const SCENE_THEMES = {
+        desert: {
+          id: 'desert', name: 'Desert', icon: '🏜️',
+          bgHex: 0x1f140b, fogHex: 0x2a1b0e, fogDensity: 0.009,
+          hemiSky: 0xffe7b8, hemiGround: 0x5c3a1e, hemiInt: 0.92,
+          sunColor: 0xffd28a, sunInt: 1.35,
+          rimColor: 0x60a5fa, rimInt: 0.35,
+          groundColor: 0xd29c59, groundRoughness: 0.92, outerRingColor: 0x8f5d2c, boardColor: 0xb97c3e, duneAmp: 1.0,
+          tileStart: '#f59e0b', tileFinish: '#b45309', tileEven: '#e7c188', tileOdd: '#d8ae70',
+          tileBorder: '#78350f', tileText: '#451a03', tileEndText: '#ffffff',
+          archPillar: 0x78350f, archCheckA: '#1c130a', archCheckB: '#fef3c7',
+          rugColor: 0x7c2d12, trayColor: 0x78350f
+        },
+        aztec: {
+          id: 'aztec', name: 'Aztec Jungle', icon: '🐍',
+          bgHex: 0x0b2216, fogHex: 0x102e1e, fogDensity: 0.0095,
+          hemiSky: 0xbbf7d0, hemiGround: 0x1c3d28, hemiInt: 0.96,
+          sunColor: 0xffe094, sunInt: 1.32,
+          rimColor: 0x34d399, rimInt: 0.38,
+          groundColor: 0x2b5e31, groundRoughness: 0.92, outerRingColor: 0x3e523a, boardColor: 0x5d6e4f, duneAmp: 1.15,
+          tileStart: '#ca8a04', tileFinish: '#92400e', tileEven: '#aba38c', tileOdd: '#978f78',
+          tileBorder: '#14532d', tileText: '#1c1917', tileEndText: '#ffffff',
+          archPillar: 0x57534e, archCheckA: '#14532d', archCheckB: '#fde68a',
+          rugColor: 0x14532d, trayColor: 0x44403c
+        },
+        nyc: {
+          id: 'nyc', name: 'New York', icon: '🐀',
+          bgHex: 0x111827, fogHex: 0x1b2434, fogDensity: 0.0085,
+          hemiSky: 0xbfdbfe, hemiGround: 0x27272a, hemiInt: 0.95,
+          sunColor: 0xfde68a, sunInt: 1.28,
+          rimColor: 0xf59e0b, rimInt: 0.42,
+          groundColor: 0x2c313c, groundRoughness: 0.94, outerRingColor: 0x6b7280, boardColor: 0x3b4252, duneAmp: 0.04,
+          tileStart: '#eab308', tileFinish: '#b91c1c', tileEven: '#64748b', tileOdd: '#526074',
+          tileBorder: '#facc15', tileText: '#f8fafc', tileEndText: '#111827',
+          archPillar: 0x374151, archCheckA: '#111827', archCheckB: '#facc15',
+          rugColor: 0x1f2937, trayColor: 0x4b5563
+        },
+        forest: {
+          id: 'forest', name: 'Forest', icon: '🐿️',
+          bgHex: 0x11241a, fogHex: 0x183022, fogDensity: 0.009,
+          hemiSky: 0xd9f99d, hemiGround: 0x365314, hemiInt: 0.95,
+          sunColor: 0xffe4a3, sunInt: 1.32,
+          rimColor: 0x6ee7b7, rimInt: 0.35,
+          groundColor: 0x3a6f35, groundRoughness: 0.93, outerRingColor: 0x5c3d24, boardColor: 0x527a3e, duneAmp: 1.25,
+          tileStart: '#65a30d', tileFinish: '#9a3412', tileEven: '#c8a172', tileOdd: '#b48b5c',
+          tileBorder: '#3f6212', tileText: '#2c1810', tileEndText: '#ffffff',
+          archPillar: 0x5c3a1e, archCheckA: '#14532d', archCheckB: '#fef3c7',
+          rugColor: 0x3f6212, trayColor: 0x5c3a1e
+        },
+        sea: {
+          id: 'sea', name: 'Under the Sea', icon: '🦭',
+          bgHex: 0x072642, fogHex: 0x0a355c, fogDensity: 0.0105,
+          hemiSky: 0x67e8f9, hemiGround: 0x0c4a6e, hemiInt: 1.02,
+          sunColor: 0xdbeafe, sunInt: 1.28,
+          rimColor: 0x2dd4bf, rimInt: 0.48,
+          groundColor: 0x428ea6, groundRoughness: 0.88, outerRingColor: 0x1d5f7a, boardColor: 0x63a6b8, duneAmp: 0.95,
+          tileStart: '#0d9488', tileFinish: '#0369a1', tileEven: '#dfd6be', tileOdd: '#ccc2a8',
+          tileBorder: '#0e7490', tileText: '#083344', tileEndText: '#ffffff',
+          archPillar: 0x155e75, archCheckA: '#083344', archCheckB: '#a5f3fc',
+          rugColor: 0x115e59, trayColor: 0x155e75
+        }
+      };
+
       const CARD_TEX_CACHE = new Map();
       const DIE_TEX_CACHE = new Map();
       let CONFETTI_SHARED = null;
@@ -309,8 +372,16 @@
         finishPiles: { winner: null, loser: null },
         ticketStack: null,
         ticketOrigin: new THREE.Vector3(-2.3, 0.45, 2.35),
+        themeId: 'desert',
+        lights: null,
+        groundGroup: null,
+        trackArchGroup: null,
+        propsGroup: null,
+        ticketTrayMesh: null,
+        rugMesh: null,
         pyramidGroup: null,
         palms: [],
+        seaBubbles: [],
         wind: {
           dirX: Math.cos(0.7),
           dirZ: Math.sin(0.7),
@@ -402,7 +473,7 @@
             this.raycaster = new THREE.Raycaster();
             this.pointer = new THREE.Vector2();
 
-            // Golden-hour desert lighting
+            // Scene lighting (configured dynamically per theme)
             const hemi = new THREE.HemisphereLight(0xffe7b8, 0x5c3a1e, 0.92);
             this.scene.add(hemi);
 
@@ -424,7 +495,16 @@
             const rim = new THREE.DirectionalLight(0x60a5fa, 0.35);
             rim.position.set(-16, 12, -18);
             this.scene.add(rim);
+            this.lights = { hemi, sun, rim };
 
+            this.groundGroup = new THREE.Group();
+            this.scene.add(this.groundGroup);
+            this.trackArchGroup = new THREE.Group();
+            this.scene.add(this.trackArchGroup);
+            this.propsGroup = new THREE.Group();
+            this.scene.add(this.propsGroup);
+
+            this.applyThemeAtmosphere(this.getTheme());
             this.buildDesertGround();
             this.buildTrackSpaces();
             this.buildPyramidAndBoardStacks();
@@ -440,47 +520,169 @@
           }
         },
 
+        getTheme(id = null) {
+          const key = id || this.themeId || 'desert';
+          return SCENE_THEMES[key] || SCENE_THEMES.desert;
+        },
+
+        applyThemeAtmosphere(theme) {
+          if (!this.scene || !theme) return;
+          this.scene.background = new THREE.Color(theme.bgHex);
+          this.scene.fog = new THREE.FogExp2(theme.fogHex, theme.fogDensity);
+          if (this.lights) {
+            this.lights.hemi.color.setHex(theme.hemiSky);
+            this.lights.hemi.groundColor.setHex(theme.hemiGround);
+            this.lights.hemi.intensity = theme.hemiInt;
+            this.lights.sun.color.setHex(theme.sunColor);
+            this.lights.sun.intensity = theme.sunInt;
+            this.lights.rim.color.setHex(theme.rimColor);
+            this.lights.rim.intensity = theme.rimInt;
+          }
+        },
+
+        setTheme(themeId) {
+          const next = SCENE_THEMES[themeId] ? themeId : 'desert';
+          const changed = next !== this.themeId;
+          this.themeId = next;
+          if (!this.ready || !changed) return;
+          const theme = this.getTheme(next);
+          this.applyThemeAtmosphere(theme);
+          this.buildDesertGround();
+          this.repaintTrackTiles(theme);
+          this.buildFinishArch(theme);
+          this.buildThemeCenterpiece(next);
+          if (this.ticketTrayMesh && this.ticketTrayMesh.material) {
+            this.ticketTrayMesh.material.color.setHex(theme.trayColor);
+          }
+          if (this.rugMesh && this.rugMesh.material) {
+            this.rugMesh.material.color.setHex(theme.rugColor);
+          }
+          this.buildPalms();
+          this.rebuildRacersForTheme(next);
+        },
+
         buildDesertGround() {
+          if (!this.groundGroup) return;
+          clearGroup(this.groundGroup);
+          const theme = this.getTheme();
           const groundGeo = new THREE.PlaneGeometry(130, 130, 32, 32);
           const pos = groundGeo.attributes.position;
+          const amp = theme.duneAmp != null ? theme.duneAmp : 1.0;
           for (let i = 0; i < pos.count; i++) {
             const x = pos.getX(i);
             const y = pos.getY(i);
             const dist = Math.hypot(x, y);
             if (dist > 15.5) {
-              const dune = Math.sin(x * 0.16) * Math.cos(y * 0.15) * 1.25 + Math.sin((x + y) * 0.08) * 0.6;
+              const dune = (Math.sin(x * 0.16) * Math.cos(y * 0.15) * 1.25 + Math.sin((x + y) * 0.08) * 0.6) * amp;
               pos.setZ(i, dune * Math.min(1, (dist - 15.5) / 8));
             }
           }
           groundGeo.computeVertexNormals();
           const ground = new THREE.Mesh(
             groundGeo,
-            new THREE.MeshStandardMaterial({ color: 0xd29c59, roughness: 0.92, metalness: 0.02 })
+            new THREE.MeshStandardMaterial({ color: theme.groundColor, roughness: theme.groundRoughness, metalness: 0.02 })
           );
           ground.rotation.x = -Math.PI / 2;
           ground.position.y = -0.18;
           ground.receiveShadow = true;
-          this.scene.add(ground);
+          this.groundGroup.add(ground);
 
-          // Main circular sandstone game table
+          // Main circular game table
           const outerRing = new THREE.Mesh(
             new THREE.CylinderGeometry(14.5, 15.1, 0.24, 56),
-            new THREE.MeshStandardMaterial({ color: 0x8f5d2c, roughness: 0.88 })
+            new THREE.MeshStandardMaterial({ color: theme.outerRingColor, roughness: 0.88 })
           );
           outerRing.position.y = -0.16;
           outerRing.receiveShadow = true;
-          this.scene.add(outerRing);
+          this.groundGroup.add(outerRing);
 
           const board = new THREE.Mesh(
             new THREE.CylinderGeometry(9.7, 10.2, 0.28, 48),
-            new THREE.MeshStandardMaterial({ color: 0xb97c3e, roughness: 0.85 })
+            new THREE.MeshStandardMaterial({ color: theme.boardColor, roughness: 0.85 })
           );
           board.position.y = -0.08;
           board.receiveShadow = true;
-          this.scene.add(board);
+          this.groundGroup.add(board);
+
+          // NYC street lane markings on outer asphalt
+          if (theme.id === 'nyc') {
+            const stripeMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
+            for (let s = 0; s < 16; s++) {
+              const a = (s / 16) * Math.PI * 2;
+              const dash = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.02, 1.1), stripeMat);
+              dash.position.set(Math.cos(a) * 11.4, -0.03, Math.sin(a) * 11.4);
+              dash.rotation.y = -a;
+              this.groundGroup.add(dash);
+            }
+          }
+        },
+
+        makeTrackTileCanvas(i, theme) {
+          const c = document.createElement('canvas');
+          c.width = 128; c.height = 128;
+          const ctx = c.getContext('2d');
+          ctx.fillStyle = i === 0 ? theme.tileStart : (i === 15 ? theme.tileFinish : (i % 2 === 0 ? theme.tileEven : theme.tileOdd));
+          ctx.fillRect(0, 0, 128, 128);
+          ctx.strokeStyle = theme.tileBorder;
+          ctx.lineWidth = 6;
+          ctx.strokeRect(4, 4, 120, 120);
+          ctx.fillStyle = i === 0 || i === 15 ? theme.tileEndText : theme.tileText;
+          ctx.font = 'bold 48px Cinzel, serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(String(i + 1), 64, 66);
+          return c;
+        },
+
+        repaintTrackTiles(theme) {
+          this.spaceMeshes.forEach((tile, i) => {
+            if (!tile.material) return;
+            if (tile.material.map) tile.material.map.dispose();
+            const tex = new THREE.CanvasTexture(this.makeTrackTileCanvas(i, theme));
+            tex.needsUpdate = true;
+            tile.material.map = tex;
+            tile.material.needsUpdate = true;
+          });
+        },
+
+        buildFinishArch(theme) {
+          if (!this.trackArchGroup) return;
+          clearGroup(this.trackArchGroup);
+          const radius = 7.4;
+          const finishAngle = (-0.5 / 16) * Math.PI * 2 - Math.PI / 2;
+          const archGroup = new THREE.Group();
+          const pillarMat = new THREE.MeshStandardMaterial({ color: theme.archPillar, roughness: 0.7 });
+          const p1 = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.18, 3.2, 12), pillarMat);
+          p1.position.set(0, 1.6, -1.25);
+          const p2 = p1.clone();
+          p2.position.z = 1.25;
+          const bCanvas = document.createElement('canvas');
+          bCanvas.width = 256; bCanvas.height = 48;
+          const bCtx = bCanvas.getContext('2d');
+          for (let x = 0; x < 16; x++) {
+            for (let y = 0; y < 3; y++) {
+              bCtx.fillStyle = (x + y) % 2 === 0 ? theme.archCheckA : theme.archCheckB;
+              bCtx.fillRect(x * 16, y * 16, 16, 16);
+            }
+          }
+          const banner = new THREE.Mesh(
+            new THREE.BoxGeometry(0.20, 0.48, 2.8),
+            new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(bCanvas), roughness: 0.45, metalness: 0.2 })
+          );
+          banner.position.set(0, 3.05, 0);
+          const strip = new THREE.Mesh(
+            new THREE.BoxGeometry(0.42, 0.04, 2.4),
+            new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(bCanvas), roughness: 0.8 })
+          );
+          strip.position.set(0, 0.21, 0);
+          archGroup.add(p1, p2, banner, strip);
+          archGroup.position.set(Math.cos(finishAngle) * radius, 0, Math.sin(finishAngle) * radius);
+          archGroup.rotation.y = -finishAngle + Math.PI / 2;
+          this.trackArchGroup.add(archGroup);
         },
 
         buildTrackSpaces() {
+          const theme = this.getTheme();
           const radius = 7.4;
           for (let i = 0; i < 16; i++) {
             const angle = (i / 16) * Math.PI * 2 - Math.PI / 2;
@@ -489,23 +691,9 @@
             const heading = -angle;
             this.spaceCoords.push({ x, z, angle, heading });
 
-            const c = document.createElement('canvas');
-            c.width = 128; c.height = 128;
-            const ctx = c.getContext('2d');
-            ctx.fillStyle = i === 0 ? '#f59e0b' : (i === 15 ? '#b45309' : (i % 2 === 0 ? '#e7c188' : '#d8ae70'));
-            ctx.fillRect(0, 0, 128, 128);
-            ctx.strokeStyle = '#78350f';
-            ctx.lineWidth = 6;
-            ctx.strokeRect(4, 4, 120, 120);
-            ctx.fillStyle = i === 0 || i === 15 ? '#ffffff' : '#451a03';
-            ctx.font = 'bold 48px Cinzel, serif';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(String(i + 1), 64, 66);
-
             const tile = new THREE.Mesh(
               new THREE.BoxGeometry(2.15, 0.24, 2.15),
-              new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(c), roughness: 0.8 })
+              new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(this.makeTrackTileCanvas(i, theme)), roughness: 0.8 })
             );
             tile.position.set(x, 0.08, z);
             tile.rotation.y = -angle;
@@ -528,39 +716,7 @@
             this.spaceHighlights.push(hl);
           }
 
-          // Finish line arch between space 16 and 1 + checkered finish strip
-          const finishAngle = (-0.5 / 16) * Math.PI * 2 - Math.PI / 2;
-          const archGroup = new THREE.Group();
-          const pillarMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.7 });
-          const p1 = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.18, 3.2, 12), pillarMat);
-          p1.position.set(0, 1.6, -1.25);
-          const p2 = p1.clone();
-          p2.position.z = 1.25;
-          // Checkered banner across the arch top
-          const bCanvas = document.createElement('canvas');
-          bCanvas.width = 256; bCanvas.height = 48;
-          const bCtx = bCanvas.getContext('2d');
-          for (let x = 0; x < 16; x++) {
-            for (let y = 0; y < 3; y++) {
-              bCtx.fillStyle = (x + y) % 2 === 0 ? '#1c130a' : '#fef3c7';
-              bCtx.fillRect(x * 16, y * 16, 16, 16);
-            }
-          }
-          const banner = new THREE.Mesh(
-            new THREE.BoxGeometry(0.20, 0.48, 2.8),
-            new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(bCanvas), roughness: 0.45, metalness: 0.2 })
-          );
-          banner.position.set(0, 3.05, 0);
-          // Checkered finish strip on the sand directly under the arch
-          const strip = new THREE.Mesh(
-            new THREE.BoxGeometry(0.42, 0.04, 2.4),
-            new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(bCanvas), roughness: 0.8 })
-          );
-          strip.position.set(0, 0.21, 0);
-          archGroup.add(p1, p2, banner, strip);
-          archGroup.position.set(Math.cos(finishAngle) * radius, 0, Math.sin(finishAngle) * radius);
-          archGroup.rotation.y = -finishAngle + Math.PI / 2;
-          this.scene.add(archGroup);
+          this.buildFinishArch(theme);
 
           // Post-finish winner's runway (spaces 16, 17, 18) stays dead-center on the track
           // through the finish arch onto Spaces 1/2/3 (stacking ON TOP of any camels there, never to the side!)
@@ -577,43 +733,383 @@
           return this.spaceCoords[idx] || this.spaceCoords[0];
         },
 
-        buildPyramidAndBoardStacks() {
-          // Stepped Pyramid (clickable to shake)
-          this.pyramidGroup = new THREE.Group();
-          const mat = new THREE.MeshStandardMaterial({ color: 0xd9a05b, roughness: 0.72, metalness: 0.05 });
-          const tiers = [
-            { size: 4.1, h: 0.62, y: 0.34 },
-            { size: 3.1, h: 0.62, y: 0.96 },
-            { size: 2.1, h: 0.62, y: 1.58 },
-            { size: 1.2, h: 0.62, y: 2.20 }
-          ];
-          tiers.forEach(t => {
-            const m = new THREE.Mesh(new THREE.BoxGeometry(t.size, t.h, t.size), mat);
-            m.position.y = t.y;
-            m.castShadow = true;
-            m.receiveShadow = true;
-            m.userData = { clickKind: 'pyramid' };
-            this.pyramidGroup.add(m);
-          });
-          const cap = new THREE.Mesh(
-            new THREE.ConeGeometry(0.78, 0.92, 4),
-            new THREE.MeshStandardMaterial({ color: 0xfbbf24, roughness: 0.25, metalness: 0.7 })
-          );
-          cap.position.y = 2.95;
-          cap.rotation.y = Math.PI / 4;
-          cap.castShadow = true;
-          cap.userData = { clickKind: 'pyramid' };
-          this.pyramidGroup.add(cap);
-          this.scene.add(this.pyramidGroup);
+        buildThemeCenterpiece(themeId) {
+          if (!this.pyramidGroup) return;
+          clearGroup(this.pyramidGroup);
+          const id = themeId || this.themeId || 'desert';
 
-          // 5 Pyramid Tickets stacked visually on a small brass tray right beside the pyramid
-          const ticketTray = new THREE.Mesh(
+          if (id === 'aztec') {
+            // Aztec Stepped Stone Temple Pyramid with staircases, moss trim, and summit temple
+            const stoneA = new THREE.MeshStandardMaterial({ color: 0x7a766c, roughness: 0.85 });
+            const stoneB = new THREE.MeshStandardMaterial({ color: 0x625f57, roughness: 0.88 });
+            const mossMat = new THREE.MeshStandardMaterial({ color: 0x3f7a2c, roughness: 0.82 });
+            const goldMat = new THREE.MeshStandardMaterial({ color: 0xfbbf24, roughness: 0.28, metalness: 0.72 });
+            const darkMat = new THREE.MeshStandardMaterial({ color: 0x161412, roughness: 0.95 });
+
+            const tiers = [
+              { size: 4.15, h: 0.56, y: 0.31 },
+              { size: 3.30, h: 0.56, y: 0.87 },
+              { size: 2.48, h: 0.56, y: 1.43 },
+              { size: 1.72, h: 0.52, y: 1.97 }
+            ];
+            tiers.forEach((t, idx) => {
+              const m = new THREE.Mesh(new THREE.BoxGeometry(t.size, t.h, t.size), idx % 2 === 0 ? stoneA : stoneB);
+              m.position.y = t.y;
+              m.castShadow = true;
+              m.receiveShadow = true;
+              this.pyramidGroup.add(m);
+              const trim = new THREE.Mesh(new THREE.BoxGeometry(t.size + 0.08, 0.08, t.size + 0.08), mossMat);
+              trim.position.y = t.y + t.h * 0.45;
+              this.pyramidGroup.add(trim);
+            });
+
+            // Stepped central staircases on front (+Z) and back (-Z)
+            [1, -1].forEach((dir) => {
+              for (let s = 0; s < 8; s++) {
+                const step = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.24, 0.34), stoneA);
+                step.position.set(0, 0.2 + s * 0.26, dir * (2.15 - s * 0.19));
+                step.castShadow = true;
+                this.pyramidGroup.add(step);
+              }
+              [-0.56, 0.56].forEach((bx) => {
+                const rail = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.32, 2.3), stoneB);
+                rail.position.set(bx, 1.15, dir * 1.48);
+                rail.rotation.x = dir * 0.76;
+                rail.castShadow = true;
+                this.pyramidGroup.add(rail);
+                const head = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.28, 0.32), goldMat);
+                head.position.set(bx, 0.28, dir * 2.24);
+                this.pyramidGroup.add(head);
+              });
+            });
+
+            // Flat summit temple sanctuary + recessed dark doorway + golden sun emblem
+            const temple = new THREE.Mesh(new THREE.BoxGeometry(1.32, 0.86, 1.24), stoneA);
+            temple.position.y = 2.66;
+            temple.castShadow = true;
+            const roof = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.20, 1.44), stoneB);
+            roof.position.y = 3.16;
+            roof.castShadow = true;
+            const door = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.56, 1.28), darkMat);
+            door.position.y = 2.52;
+            const sunDisc = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.10, 16), goldMat);
+            sunDisc.rotation.x = Math.PI / 2;
+            sunDisc.position.set(0, 3.45, 0);
+            this.pyramidGroup.add(temple, roof, door, sunDisc);
+          } else if (id === 'nyc') {
+            // New York Garbage Pile: overflowing metal trash can, knotted black/green bags, pizza boxes, tin cans & banana peel
+            const blackBag = new THREE.MeshStandardMaterial({ color: 0x1e222a, roughness: 0.32, metalness: 0.12 });
+            const greenBag = new THREE.MeshStandardMaterial({ color: 0x1d4d32, roughness: 0.35, metalness: 0.10 });
+            const steelMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.42, metalness: 0.65 });
+            const boxMat = new THREE.MeshStandardMaterial({ color: 0xc29362, roughness: 0.88 });
+            const redMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.6 });
+            const yellowMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.5 });
+            const bottleMat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.2, metalness: 0.1 });
+
+            // Base concrete curb pad
+            const base = new THREE.Mesh(new THREE.CylinderGeometry(2.15, 2.28, 0.16, 16), new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.9 }));
+            base.position.y = 0.10;
+            base.receiveShadow = true;
+            this.pyramidGroup.add(base);
+
+            // Tilted galvanized NYC trash can + lid
+            const canGroup = new THREE.Group();
+            const canBody = new THREE.Mesh(new THREE.CylinderGeometry(0.66, 0.56, 1.65, 16), steelMat);
+            canBody.position.y = 0.85;
+            canBody.castShadow = true;
+            const canRim = new THREE.Mesh(new THREE.TorusGeometry(0.66, 0.05, 8, 16), steelMat);
+            canRim.rotation.x = Math.PI / 2;
+            canRim.position.y = 1.66;
+            const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.72, 0.12, 16), steelMat);
+            lid.position.set(0.55, 1.85, 0.18);
+            lid.rotation.set(0.35, 0, -0.58);
+            lid.castShadow = true;
+            canGroup.add(canBody, canRim, lid);
+            canGroup.position.set(-0.55, 0.12, -0.42);
+            canGroup.rotation.set(0.08, 0.2, -0.14);
+            this.pyramidGroup.add(canGroup);
+
+            // Heaped mound of glossy knotted garbage bags
+            const bags = [
+              [0.0, 0.65, 0.15, 1.12, 0.88, 1.05, true],
+              [0.95, 0.55, 0.42, 0.84, 0.72, 0.88, false],
+              [-0.95, 0.52, 0.58, 0.80, 0.68, 0.82, true],
+              [0.65, 0.58, -0.82, 0.86, 0.74, 0.82, true],
+              [-0.15, 1.38, 0.08, 0.92, 0.76, 0.88, false],
+              [0.52, 1.24, 0.32, 0.72, 0.64, 0.74, true],
+              [-0.62, 1.18, 0.25, 0.66, 0.58, 0.68, true],
+              [0.08, 2.02, -0.02, 0.68, 0.60, 0.68, true],
+              [0.12, 2.52, 0.04, 0.44, 0.40, 0.44, false]
+            ];
+            bags.forEach(([x, y, z, sx, sy, sz, isBlack], idx) => {
+              const mat = isBlack ? blackBag : greenBag;
+              const bag = new THREE.Mesh(new THREE.SphereGeometry(0.75, 12, 10), mat);
+              bag.scale.set(sx, sy, sz);
+              bag.position.set(x, y, z);
+              bag.castShadow = true;
+              bag.receiveShadow = true;
+              this.pyramidGroup.add(bag);
+              // Tied bag knot on top
+              const knot = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.28, 6), mat);
+              knot.position.set(x, y + 0.75 * sy + 0.06, z);
+              knot.rotation.z = (idx % 2 ? 0.25 : -0.25);
+              this.pyramidGroup.add(knot);
+            });
+
+            // Stacked NYC pizza boxes peeking out of the pile
+            [[0.95, 0.34, 1.18, 0.22], [0.85, 0.49, 1.12, -0.15], [-0.95, 0.92, -0.82, 0.45]].forEach(([px, py, pz, ry]) => {
+              const pbox = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.14, 0.95), boxMat);
+              pbox.position.set(px, py, pz);
+              pbox.rotation.set(0.12, ry, -0.08);
+              pbox.castShadow = true;
+              const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.15, 0.24), redMat);
+              stripe.position.set(px, py + 0.01, pz);
+              stripe.rotation.set(0.12, ry, -0.08);
+              this.pyramidGroup.add(pbox, stripe);
+            });
+
+            // Tin cans, green bottle & banana peel on top
+            [[1.42, 0.26, -0.22, 1.2], [-1.35, 0.24, 0.95, 0.4]].forEach(([cx, cy, cz, rz]) => {
+              const tin = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.32, 10), steelMat);
+              tin.position.set(cx, cy, cz);
+              tin.rotation.z = rz;
+              tin.castShadow = true;
+              this.pyramidGroup.add(tin);
+            });
+            const bottle = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.11, 0.52, 10), bottleMat);
+            bottle.position.set(0.58, 1.85, 0.46);
+            bottle.rotation.set(0.35, 0, -0.52);
+            this.pyramidGroup.add(bottle);
+
+            for (let b = 0; b < 3; b++) {
+              const ba = (b / 3) * Math.PI * 2;
+              const peel = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.05, 0.38), yellowMat);
+              peel.position.set(0.12 + Math.cos(ba) * 0.16, 2.86, 0.04 + Math.sin(ba) * 0.16);
+              peel.rotation.set(0.45, -ba, 0);
+              this.pyramidGroup.add(peel);
+            }
+          } else if (id === 'forest') {
+            // Forest Giant Tree Stump with flared roots, concentric wood rings, leafy sprout & toadstools
+            const barkMat = new THREE.MeshStandardMaterial({ color: 0x5c3a1e, roughness: 0.94 });
+            const darkBark = new THREE.MeshStandardMaterial({ color: 0x422813, roughness: 0.96 });
+            const mossMat = new THREE.MeshStandardMaterial({ color: 0x4d8b31, roughness: 0.85 });
+            const capMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45 });
+            const stemMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.7 });
+
+            // Paint concentric tree growth rings for the cut stump top
+            const rc = document.createElement('canvas');
+            rc.width = 256; rc.height = 256;
+            const rctx = rc.getContext('2d');
+            rctx.fillStyle = '#d9b382';
+            rctx.fillRect(0, 0, 256, 256);
+            for (let r = 118; r > 8; r -= 11) {
+              rctx.beginPath();
+              rctx.arc(128, 128, r, 0, Math.PI * 2);
+              rctx.strokeStyle = r % 22 === 0 ? '#8c5a2b' : '#b27f4d';
+              rctx.lineWidth = 3.5;
+              rctx.stroke();
+            }
+            // Radial wood crack
+            rctx.strokeStyle = '#5c3a1e';
+            rctx.lineWidth = 4;
+            rctx.beginPath();
+            rctx.moveTo(128, 128); rctx.lineTo(222, 160);
+            rctx.stroke();
+            const topMat = new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(rc), roughness: 0.8 });
+
+            // Main gnarled stump trunk (bark side + wood-ring top)
+            const trunk = new THREE.Mesh(
+              new THREE.CylinderGeometry(1.58, 1.98, 2.35, 16),
+              [barkMat, topMat, barkMat]
+            );
+            trunk.position.y = 1.22;
+            trunk.castShadow = true;
+            trunk.receiveShadow = true;
+            this.pyramidGroup.add(trunk);
+
+            // Bark ridge ribs + 6 flared roots gripping the forest floor
+            for (let i = 0; i < 6; i++) {
+              const a = (i / 6) * Math.PI * 2 + 0.25;
+              const ridge = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.36, 2.25, 8), i % 2 === 0 ? darkBark : barkMat);
+              ridge.position.set(Math.cos(a) * 1.62, 1.15, Math.sin(a) * 1.62);
+              ridge.castShadow = true;
+              this.pyramidGroup.add(ridge);
+
+              const root = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.38, 1.45, 8), darkBark);
+              root.position.set(Math.cos(a) * 2.15, 0.36, Math.sin(a) * 2.15);
+              root.rotation.z = -Math.cos(a) * 1.15;
+              root.rotation.x = Math.sin(a) * 1.15;
+              root.castShadow = true;
+              this.pyramidGroup.add(root);
+            }
+
+            // Moss cushion + sprouting green sapling twig on the side
+            const mossPatch = new THREE.Mesh(new THREE.SphereGeometry(0.55, 10, 8), mossMat);
+            mossPatch.scale.set(1.2, 0.42, 0.9);
+            mossPatch.position.set(-1.35, 0.34, 1.05);
+            this.pyramidGroup.add(mossPatch);
+
+            const twig = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.08, 1.05, 6), barkMat);
+            twig.position.set(1.42, 2.15, 0.52);
+            twig.rotation.z = -0.48;
+            twig.castShadow = true;
+            this.pyramidGroup.add(twig);
+            [[1.76, 2.66, 0.56], [1.58, 2.78, 0.35], [1.85, 2.48, 0.34]].forEach(([lx, ly, lz]) => {
+              const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.24, 8, 8), mossMat);
+              leaf.scale.set(1.2, 0.5, 0.8);
+              leaf.position.set(lx, ly, lz);
+              this.pyramidGroup.add(leaf);
+            });
+
+            // Cluster of red toadstool mushrooms around the roots
+            [[1.38, 0.08, 1.45, 1.0], [1.72, 0.08, 1.12, 0.72], [-1.45, 0.08, -1.32, 0.88]].forEach(([mx, my, mz, sc]) => {
+              const st = new THREE.Mesh(new THREE.CylinderGeometry(0.10 * sc, 0.14 * sc, 0.38 * sc, 8), stemMat);
+              st.position.set(mx, my + 0.19 * sc, mz);
+              const cap = new THREE.Mesh(new THREE.SphereGeometry(0.28 * sc, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.58), capMat);
+              cap.position.set(mx, my + 0.36 * sc, mz);
+              cap.castShadow = true;
+              const dot = new THREE.Mesh(new THREE.SphereGeometry(0.06 * sc, 6, 6), stemMat);
+              dot.position.set(mx + 0.10 * sc, my + 0.52 * sc, mz + 0.08 * sc);
+              this.pyramidGroup.add(st, cap, dot);
+            });
+          } else if (id === 'sea') {
+            // Under-the-Sea Sunken Shipwreck with tilted wooden hull, broken mast, tattered sail, portholes & treasure chest
+            const woodA = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.88 });
+            const woodB = new THREE.MeshStandardMaterial({ color: 0x3e2615, roughness: 0.92 });
+            const mossMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.85 });
+            const sailMat = new THREE.MeshStandardMaterial({ color: 0xf1ebd8, roughness: 0.78, side: THREE.DoubleSide });
+            const brassMat = new THREE.MeshStandardMaterial({ color: 0xfbbf24, roughness: 0.28, metalness: 0.8 });
+            const ironMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5, metalness: 0.7 });
+
+            const ship = new THREE.Group();
+            ship.position.set(0, 0.25, -0.1);
+            ship.rotation.set(0.08, 0.42, -0.18);
+
+            // Main hull + pointed bow
+            const hull = new THREE.Mesh(new THREE.BoxGeometry(1.75, 1.15, 3.25), woodA);
+            hull.position.set(0, 0.55, 0);
+            hull.castShadow = true;
+            hull.receiveShadow = true;
+            ship.add(hull);
+
+            const bow = new THREE.Mesh(new THREE.ConeGeometry(1.18, 1.45, 4), woodB);
+            bow.rotation.x = Math.PI / 2;
+            bow.rotation.y = Math.PI / 4;
+            bow.scale.set(1.05, 1.0, 0.78);
+            bow.position.set(0, 0.58, 2.15);
+            bow.castShadow = true;
+            ship.add(bow);
+
+            // Raised stern captain's cabin
+            const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.68, 0.82, 1.15), woodB);
+            cabin.position.set(0, 1.42, -1.05);
+            cabin.castShadow = true;
+            ship.add(cabin);
+
+            // Deck gunwales / side planks + brass portholes
+            [-0.86, 0.86].forEach((sx) => {
+              const rail = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.28, 3.1), woodB);
+              rail.position.set(sx, 1.24, 0.05);
+              ship.add(rail);
+              [-0.85, 0.0, 0.85].forEach((pz) => {
+                const ph = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.045, 8, 14), brassMat);
+                ph.rotation.y = Math.PI / 2;
+                ph.position.set(sx + (sx > 0 ? 0.03 : -0.03), 0.72, pz);
+                ship.add(ph);
+              });
+            });
+
+            // Snapped leaning wooden mainmast + yardarm + tattered sail
+            const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.10, 0.14, 2.75, 10), woodB);
+            mast.position.set(0, 2.15, 0.35);
+            mast.rotation.z = 0.24;
+            mast.rotation.x = 0.14;
+            mast.castShadow = true;
+            ship.add(mast);
+
+            const yard = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 2.05, 8), woodA);
+            yard.rotation.z = Math.PI / 2 + 0.18;
+            yard.position.set(-0.22, 2.72, 0.55);
+            ship.add(yard);
+
+            const sail = new THREE.Mesh(new THREE.PlaneGeometry(1.75, 1.15, 4, 3), sailMat);
+            sail.position.set(-0.18, 2.12, 0.72);
+            sail.rotation.set(-0.18, 0.12, 0.16);
+            sail.castShadow = true;
+            ship.add(sail);
+
+            // Seaweed draped over hull
+            const algae = new THREE.Mesh(new THREE.SphereGeometry(0.45, 8, 8), mossMat);
+            algae.scale.set(1.4, 0.45, 0.9);
+            algae.position.set(-0.65, 1.15, 0.85);
+            ship.add(algae);
+
+            this.pyramidGroup.add(ship);
+
+            // Iron anchor + open golden treasure chest beside the wreck
+            const anchorShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.82, 8), ironMat);
+            anchorShaft.position.set(1.42, 0.42, 1.15);
+            anchorShaft.rotation.z = 0.55;
+            const anchorFluke = new THREE.Mesh(new THREE.TorusGeometry(0.28, 0.055, 6, 12, Math.PI), ironMat);
+            anchorFluke.position.set(1.62, 0.24, 1.15);
+            anchorFluke.rotation.z = Math.PI + 0.55;
+            this.pyramidGroup.add(anchorShaft, anchorFluke);
+
+            const chest = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.44, 0.52), woodB);
+            chest.position.set(-1.32, 0.30, 1.15);
+            chest.rotation.y = 0.55;
+            chest.castShadow = true;
+            const goldPile = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), brassMat);
+            goldPile.scale.set(1.15, 0.55, 0.82);
+            goldPile.position.set(-1.32, 0.54, 1.15);
+            this.pyramidGroup.add(chest, goldPile);
+          } else {
+            // Classic Desert Stepped Sandstone Pyramid (exact original look!)
+            const mat = new THREE.MeshStandardMaterial({ color: 0xd9a05b, roughness: 0.72, metalness: 0.05 });
+            const tiers = [
+              { size: 4.1, h: 0.62, y: 0.34 },
+              { size: 3.1, h: 0.62, y: 0.96 },
+              { size: 2.1, h: 0.62, y: 1.58 },
+              { size: 1.2, h: 0.62, y: 2.20 }
+            ];
+            tiers.forEach(t => {
+              const m = new THREE.Mesh(new THREE.BoxGeometry(t.size, t.h, t.size), mat);
+              m.position.y = t.y;
+              m.castShadow = true;
+              m.receiveShadow = true;
+              this.pyramidGroup.add(m);
+            });
+            const cap = new THREE.Mesh(
+              new THREE.ConeGeometry(0.78, 0.92, 4),
+              new THREE.MeshStandardMaterial({ color: 0xfbbf24, roughness: 0.25, metalness: 0.7 })
+            );
+            cap.position.y = 2.95;
+            cap.rotation.y = Math.PI / 4;
+            cap.castShadow = true;
+            this.pyramidGroup.add(cap);
+          }
+
+          // Mark every child mesh clickable to shake/roll!
+          this.pyramidGroup.traverse((c) => {
+            if (c.isMesh) c.userData.clickKind = 'pyramid';
+          });
+        },
+
+        buildPyramidAndBoardStacks() {
+          const theme = this.getTheme();
+          // Centerpiece (clickable to shake)
+          this.pyramidGroup = new THREE.Group();
+          this.scene.add(this.pyramidGroup);
+          this.buildThemeCenterpiece(theme.id);
+
+          // 5 Pyramid Tickets stacked visually on a small brass tray right beside the centerpiece
+          this.ticketTrayMesh = new THREE.Mesh(
             new THREE.BoxGeometry(1.15, 0.08, 0.85),
-            new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.7 })
+            new THREE.MeshStandardMaterial({ color: theme.trayColor, roughness: 0.7 })
           );
-          ticketTray.position.set(-2.3, 0.09, 2.35);
-          ticketTray.receiveShadow = true;
-          this.scene.add(ticketTray);
+          this.ticketTrayMesh.position.set(-2.3, 0.09, 2.35);
+          this.ticketTrayMesh.receiveShadow = true;
+          this.scene.add(this.ticketTrayMesh);
 
           this.ticketStack = new THREE.Group();
           const ticketTex = makeCardTexture('#fbbf24', '🎟', '+1💰');
@@ -630,14 +1126,14 @@
           }
           this.scene.add(this.ticketStack);
 
-          // Dice staging rug in front of the pyramid
-          const rug = new THREE.Mesh(
+          // Dice staging rug in front of the centerpiece
+          this.rugMesh = new THREE.Mesh(
             new THREE.BoxGeometry(4.3, 0.08, 1.05),
-            new THREE.MeshStandardMaterial({ color: 0x7c2d12, roughness: 0.9 })
+            new THREE.MeshStandardMaterial({ color: theme.rugColor, roughness: 0.9 })
           );
-          rug.position.set(1.3, 0.09, 3.15);
-          rug.receiveShadow = true;
-          this.scene.add(rug);
+          this.rugMesh.position.set(1.3, 0.09, 3.15);
+          this.rugMesh.receiveShadow = true;
+          this.scene.add(this.rugMesh);
 
           // 5 Coloured 3D Leg Betting Card Stacks arranged along the back-inner arc of the board
           const racing = CAMEL_DEFS.filter(c => !c.crazy);
@@ -729,17 +1225,238 @@
         },
 
         buildPalms() {
+          if (!this.propsGroup) return;
+          clearGroup(this.propsGroup);
+          this.palms = [];
+          this.seaBubbles = [];
+          const id = this.themeId || 'desert';
           const spots = [
             [-17, -11], [17, -10], [-18, 12], [17, 13], [0, -19], [19, 1], [-19, 0]
           ];
-          const trunkMatA = new THREE.MeshStandardMaterial({ color: 0x6f4725, roughness: 0.92 });
-          const trunkMatB = new THREE.MeshStandardMaterial({ color: 0x5c381b, roughness: 0.95 });
+
+          if (id === 'nyc') {
+            // Classic NYC cast-iron streetlamps, red fire hydrants & silver wire trash bins
+            const ironMat = new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.45, metalness: 0.72 });
+            const globeMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, emissive: 0xfde047, emissiveIntensity: 0.85, roughness: 0.2 });
+            const redMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.38, metalness: 0.25 });
+            const silverMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.4, metalness: 0.7 });
+
+            spots.forEach(([x, z], idx) => {
+              const lamp = new THREE.Group();
+              const base = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.42, 0.9, 8), ironMat);
+              base.position.y = 0.45;
+              const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.10, 0.14, 5.4, 10), ironMat);
+              pole.position.y = 3.2;
+              pole.castShadow = true;
+              const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 1.15, 8), ironMat);
+              arm.rotation.z = Math.PI / 2;
+              arm.position.set(0.55, 5.75, 0);
+              const cap = new THREE.Mesh(new THREE.ConeGeometry(0.34, 0.24, 10), ironMat);
+              cap.position.set(1.05, 5.92, 0);
+              const globe = new THREE.Mesh(new THREE.SphereGeometry(0.28, 12, 10), globeMat);
+              globe.position.set(1.05, 5.62, 0);
+              lamp.add(base, pole, arm, cap, globe);
+              lamp.position.set(x, -0.15, z);
+              lamp.rotation.y = Math.atan2(-x, -z) + Math.PI / 2;
+              this.propsGroup.add(lamp);
+
+              // Pair alternating streetlamps with a red fire hydrant or NYC street trash bin
+              const offA = Math.atan2(z, x) + 0.16;
+              const px = Math.cos(offA) * 16.4;
+              const pz = Math.sin(offA) * 16.4;
+              if (idx % 2 === 0) {
+                const hyd = new THREE.Group();
+                const body = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.28, 0.88, 10), redMat);
+                body.position.y = 0.44;
+                body.castShadow = true;
+                const dome = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 8), redMat);
+                dome.position.y = 0.88;
+                const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.64, 8), silverMat);
+                nozzle.rotation.z = Math.PI / 2;
+                nozzle.position.y = 0.62;
+                hyd.add(body, dome, nozzle);
+                hyd.position.set(px, -0.14, pz);
+                this.propsGroup.add(hyd);
+              } else {
+                const bin = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.32, 0.92, 12), silverMat);
+                bin.position.set(px, 0.32, pz);
+                bin.castShadow = true;
+                this.propsGroup.add(bin);
+              }
+            });
+            return;
+          }
+
+          if (id === 'forest') {
+            // Layered evergreen woodland pine trees + mossy boulders + toadstools
+            const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c3a1e, roughness: 0.94 });
+            const pineMats = [
+              new THREE.MeshStandardMaterial({ color: 0x166534, roughness: 0.78 }),
+              new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.75 }),
+              new THREE.MeshStandardMaterial({ color: 0x14532d, roughness: 0.82 })
+            ];
+            const rockMat = new THREE.MeshStandardMaterial({ color: 0x6b7280, roughness: 0.92 });
+            const capMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45 });
+            const stemMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.7 });
+
+            spots.forEach(([x, z], idx) => {
+              const g = new THREE.Group();
+              const scale = 0.92 + (idx % 3) * 0.14;
+              const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.28 * scale, 0.42 * scale, 2.1 * scale, 10), trunkMat);
+              trunk.position.y = 1.05 * scale;
+              trunk.castShadow = true;
+              g.add(trunk);
+
+              // Flexible swaying upper tree joint
+              const topJoint = new THREE.Group();
+              topJoint.position.y = 1.8 * scale;
+              [
+                { r: 2.15, h: 2.4, y: 1.0 },
+                { r: 1.65, h: 2.1, y: 2.25 },
+                { r: 1.12, h: 1.8, y: 3.35 },
+                { r: 0.62, h: 1.35, y: 4.25 }
+              ].forEach((tier, ti) => {
+                const cone = new THREE.Mesh(
+                  new THREE.ConeGeometry(tier.r * scale, tier.h * scale, 9),
+                  pineMats[(idx + ti) % pineMats.length]
+                );
+                cone.position.y = tier.y * scale;
+                cone.castShadow = true;
+                topJoint.add(cone);
+              });
+              g.add(topJoint);
+              g.position.set(x, -0.15, z);
+              this.propsGroup.add(g);
+              this.palms.push({
+                x, z,
+                trunkJoints: [{ joint: topJoint, baseRotX: 0, baseRotZ: 0, weight: 0.45 }],
+                fronds: [],
+                phase: idx * 1.2 + 0.4,
+                swayAmp: 0.55
+              });
+
+              // Mossy woodland boulder + toadstool nearby
+              const offA = Math.atan2(z, x) + 0.18;
+              const rx = Math.cos(offA) * 16.5;
+              const rz = Math.sin(offA) * 16.5;
+              const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.65 + (idx % 2) * 0.25, 0), rockMat);
+              rock.scale.set(1.2, 0.72, 1.0);
+              rock.position.set(rx, 0.15, rz);
+              rock.castShadow = true;
+              this.propsGroup.add(rock);
+
+              const mst = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.10, 0.28, 7), stemMat);
+              mst.position.set(rx + 0.75, 0.02, rz + 0.35);
+              const mcap = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 6, 0, Math.PI * 2, 0, Math.PI * 0.58), capMat);
+              mcap.position.set(rx + 0.75, 0.16, rz + 0.35);
+              this.propsGroup.add(mst, mcap);
+            });
+            return;
+          }
+
+          if (id === 'sea') {
+            // Swaying tall underwater kelp clusters, colorful coral reefs, and rising air bubbles
+            const kelpMats = [
+              new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.65, side: THREE.DoubleSide }),
+              new THREE.MeshStandardMaterial({ color: 0x0d9488, roughness: 0.62, side: THREE.DoubleSide }),
+              new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.68, side: THREE.DoubleSide })
+            ];
+            const coralCols = [0xf43f5e, 0xfb923c, 0xc084fc, 0xf472b6, 0xfacc15];
+
+            spots.forEach(([x, z], idx) => {
+              // 3 swaying kelp stalks per cluster
+              for (let k = 0; k < 3; k++) {
+                const kg = new THREE.Group();
+                const segCount = 8;
+                const segH = (4.6 + (idx % 3) * 0.65 - k * 0.45) / segCount;
+                const trunkJoints = [];
+                let parent = kg;
+                const mat = kelpMats[(idx + k) % kelpMats.length];
+                for (let s = 0; s < segCount; s++) {
+                  const joint = new THREE.Group();
+                  if (s > 0) joint.position.set(0, segH, 0);
+                  const w = 0.34 * (1 - (s / segCount) * 0.45);
+                  const blade = new THREE.Mesh(new THREE.BoxGeometry(w, segH * 1.15, 0.06), mat);
+                  blade.position.y = segH * 0.5;
+                  blade.rotation.y = s * 0.42 + k;
+                  blade.castShadow = true;
+                  joint.add(blade);
+                  parent.add(joint);
+                  parent = joint;
+                  trunkJoints.push({ joint, baseRotX: 0, baseRotZ: 0, weight: 0.35 + 0.85 * ((s + 1) / segCount) });
+                }
+                kg.position.set(x + (k - 1) * 0.68, -0.18, z + ((k % 2) - 0.5) * 0.62);
+                this.propsGroup.add(kg);
+                this.palms.push({
+                  x: x + k * 0.5, z,
+                  trunkJoints,
+                  fronds: [],
+                  phase: idx * 1.3 + k * 0.9,
+                  swayAmp: 1.25
+                });
+              }
+
+              // Vibrant branching coral cluster
+              const offA = Math.atan2(z, x) + 0.20;
+              const cx = Math.cos(offA) * 16.4;
+              const cz = Math.sin(offA) * 16.4;
+              const cMat = new THREE.MeshStandardMaterial({ color: coralCols[idx % coralCols.length], roughness: 0.65 });
+              const cGrp = new THREE.Group();
+              for (let b = 0; b < 5; b++) {
+                const ba = (b / 5) * Math.PI * 2;
+                const h = 0.75 + (b % 3) * 0.35;
+                const br = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.22, h, 8), cMat);
+                br.position.set(Math.cos(ba) * 0.28, h * 0.45, Math.sin(ba) * 0.28);
+                br.rotation.z = -Math.cos(ba) * 0.36;
+                br.rotation.x = Math.sin(ba) * 0.36;
+                br.castShadow = true;
+                const tip = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 8), cMat);
+                tip.position.set(Math.cos(ba) * (0.28 + h * 0.22), h * 0.88, Math.sin(ba) * (0.28 + h * 0.22));
+                cGrp.add(br, tip);
+              }
+              cGrp.position.set(cx, -0.15, cz);
+              this.propsGroup.add(cGrp);
+            });
+
+            // Gently rising translucent underwater air bubbles
+            const bubGeo = new THREE.SphereGeometry(0.18, 10, 8);
+            const bubMat = new THREE.MeshStandardMaterial({ color: 0xe0f2fe, transparent: true, opacity: 0.42, roughness: 0.1, metalness: 0.2 });
+            for (let b = 0; b < 18; b++) {
+              const ba = (b / 18) * Math.PI * 2;
+              const rad = 11.5 + (b % 4) * 2.1;
+              const bm = new THREE.Mesh(bubGeo, bubMat);
+              const sc = 0.55 + (b % 4) * 0.28;
+              bm.scale.set(sc, sc, sc);
+              bm.position.set(Math.cos(ba) * rad, 0.5 + (b % 6) * 1.1, Math.sin(ba) * rad);
+              this.propsGroup.add(bm);
+              this.seaBubbles.push({
+                mesh: bm,
+                baseX: Math.cos(ba) * rad,
+                baseZ: Math.sin(ba) * rad,
+                speed: 0.65 + (b % 5) * 0.18,
+                phase: b * 0.9,
+                maxY: 7.5
+              });
+            }
+            return;
+          }
+
+          // Desert (exact original) OR Aztec Jungle (richer emerald jungle palms + mossy stone monoliths & golden braziers)
+          const isAztec = id === 'aztec';
+          const trunkMatA = new THREE.MeshStandardMaterial({ color: isAztec ? 0x523920 : 0x6f4725, roughness: 0.92 });
+          const trunkMatB = new THREE.MeshStandardMaterial({ color: isAztec ? 0x3f2d18 : 0x5c381b, roughness: 0.95 });
           const cocoMat = new THREE.MeshStandardMaterial({ color: 0x4a2c11, roughness: 0.75 });
-          const leafMats = [
-            new THREE.MeshStandardMaterial({ color: 0x2f8536, roughness: 0.68, side: THREE.DoubleSide }),
-            new THREE.MeshStandardMaterial({ color: 0x3b9a40, roughness: 0.65, side: THREE.DoubleSide }),
-            new THREE.MeshStandardMaterial({ color: 0x246b2c, roughness: 0.72, side: THREE.DoubleSide })
-          ];
+          const leafMats = isAztec
+            ? [
+                new THREE.MeshStandardMaterial({ color: 0x166534, roughness: 0.64, side: THREE.DoubleSide }),
+                new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.62, side: THREE.DoubleSide }),
+                new THREE.MeshStandardMaterial({ color: 0x14532d, roughness: 0.68, side: THREE.DoubleSide })
+              ]
+            : [
+                new THREE.MeshStandardMaterial({ color: 0x2f8536, roughness: 0.68, side: THREE.DoubleSide }),
+                new THREE.MeshStandardMaterial({ color: 0x3b9a40, roughness: 0.65, side: THREE.DoubleSide }),
+                new THREE.MeshStandardMaterial({ color: 0x246b2c, roughness: 0.72, side: THREE.DoubleSide })
+              ];
 
           // Build sculpted, arched, multi-segment palm frond rest data (per-frond bendable vertices!)
           const makeFrondTemplate = (length, maxWidth, droop, segs = 8) => {
@@ -748,15 +1465,11 @@
             for (let i = 0; i <= segs; i++) {
               const t = i / segs;
               const z = t * length;
-              // Parabolic graceful arch rising slightly then drooping
               const y = Math.sin(t * Math.PI * 0.72) * (0.45 * length * 0.28) - t * t * droop;
-              // Tapered leaflet silhouette (narrow stem -> wide feathery middle -> pointed tip)
               const w = Math.sin(Math.pow(t, 0.72) * Math.PI) * maxWidth;
-              // Slight serrated leaflet notch on alternate segments
               const serrate = (i > 1 && i < segs && i % 2 === 0) ? 0.86 : 1.0;
               const hw = w * serrate;
-              const vDrop = hw * 0.28; // V-shaped crease along central rachis
-              // 3 vertices per cross-section: left wing, center rib, right wing
+              const vDrop = hw * 0.28;
               positions.push(-hw, y - vDrop, z);
               positions.push(0, y + 0.05, z);
               positions.push(hw, y - vDrop, z);
@@ -786,7 +1499,6 @@
             const naturalCurve = 0.012 + (idx % 3) * 0.004;
             const height = 4.9 + (idx % 3) * 0.55;
 
-            // Articulated 10-joint flexible trunk so gusts curve/lean the whole palm smoothly to one side!
             const segCount = 10;
             const segH = height / segCount;
             const trunkJoints = [];
@@ -827,11 +1539,9 @@
               trunkJoints.push({ joint, baseRotX, baseRotZ, weight });
             }
 
-            // Crown group attached directly to the top trunk joint so it rides & tilts seamlessly with trunk lean
             const crown = new THREE.Group();
             crown.position.set(0, segH, 0);
 
-            // Cluster of 4 coconuts under the fronds
             for (let c = 0; c < 4; c++) {
               const ca = (c / 4) * Math.PI * 2 + idx * 0.7;
               const coco = new THREE.Mesh(new THREE.SphereGeometry(0.17, 10, 8), cocoMat);
@@ -842,7 +1552,6 @@
             }
 
             const frondEntries = [];
-            // Lower tier: 7 large arching fronds with individually bendable geometry
             for (let f = 0; f < 7; f++) {
               const yaw = (f / 7) * Math.PI * 2 + idx * 0.45;
               const holder = new THREE.Group();
@@ -860,7 +1569,6 @@
                 yaw, basePitch, phase: idx * 1.3 + f * 0.9, flex: 1.0
               });
             }
-            // Upper tier: 5 perkier crown fronds
             for (let f = 0; f < 5; f++) {
               const yaw = (f / 5) * Math.PI * 2 + idx * 0.8 + 0.32;
               const holder = new THREE.Group();
@@ -881,7 +1589,7 @@
 
             parent.add(crown);
             g.position.set(x, -0.15, z);
-            this.scene.add(g);
+            this.propsGroup.add(g);
             this.palms.push({
               x, z,
               trunkJoints,
@@ -890,6 +1598,25 @@
               phase: idx * 1.17 + 0.3,
               swayAmp: 0.94 + (idx % 3) * 0.07
             });
+
+            // In Aztec Jungle theme, add mossy stone pillars with glowing golden fire bowls
+            if (isAztec && idx % 2 === 0) {
+              const offA = Math.atan2(z, x) + 0.22;
+              const mx = Math.cos(offA) * 16.6;
+              const mz = Math.sin(offA) * 16.6;
+              const pillar = new THREE.Mesh(
+                new THREE.BoxGeometry(0.95, 2.2, 0.95),
+                new THREE.MeshStandardMaterial({ color: 0x68655d, roughness: 0.88 })
+              );
+              pillar.position.set(mx, 0.95, mz);
+              pillar.castShadow = true;
+              const flame = new THREE.Mesh(
+                new THREE.ConeGeometry(0.32, 0.55, 8),
+                new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0xf59e0b, emissiveIntensity: 0.9, roughness: 0.3 })
+              );
+              flame.position.set(mx, 2.32, mz);
+              this.propsGroup.add(pillar, flame);
+            }
           });
         },
 
@@ -1309,9 +2036,307 @@
           return group;
         },
 
+        createSnakeMesh(def) {
+          const group = new THREE.Group();
+          const bodyMat = new THREE.MeshStandardMaterial({ color: def.hex, roughness: 0.38, metalness: 0.12 });
+          const bandMat = new THREE.MeshStandardMaterial({ color: def.crazy ? 0xf59e0b : 0xfef3c7, roughness: 0.5 });
+          const eyeMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+          const pupilMat = new THREE.MeshBasicMaterial({ color: 0x09090b });
+          const tongueMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+
+          // Compact coiled snake base + S-body so stacked snakes sit cleanly on top of each other
+          const coil1 = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.18, 10, 22), bodyMat);
+          coil1.rotation.x = Math.PI / 2;
+          coil1.position.set(0, 0.20, -0.05);
+          coil1.castShadow = true;
+          group.add(coil1);
+
+          const coil2 = new THREE.Mesh(new THREE.TorusGeometry(0.30, 0.15, 10, 20), bodyMat);
+          coil2.rotation.x = Math.PI / 2;
+          coil2.position.set(0, 0.44, -0.02);
+          coil2.castShadow = true;
+          group.add(coil2);
+
+          // Contrasting dorsal scale bands around coils
+          for (let b = 0; b < 5; b++) {
+            const ba = (b / 5) * Math.PI * 2;
+            const band = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 8), bandMat);
+            band.scale.set(0.85, 0.72, 0.85);
+            band.position.set(Math.cos(ba) * 0.46, 0.25, -0.05 + Math.sin(ba) * 0.46);
+            group.add(band);
+          }
+
+          // Raised arched viper/cobra neck + flared hood
+          const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.17, 0.56, 10), bodyMat);
+          neck.position.set(0, 0.68, 0.26);
+          neck.rotation.x = 0.24;
+          neck.castShadow = true;
+          group.add(neck);
+
+          const hood = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 8), bandMat);
+          hood.scale.set(1.22, 1.05, 0.45);
+          hood.position.set(0, 0.78, 0.28);
+          group.add(hood);
+
+          // Sculpted head facing +Z, eyes & forked tongue
+          const head = new THREE.Mesh(new THREE.SphereGeometry(0.20, 12, 10), bodyMat);
+          head.scale.set(1.05, 0.72, 1.38);
+          head.position.set(0, 0.96, 0.46);
+          head.castShadow = true;
+          group.add(head);
+
+          [-0.12, 0.12].forEach((ex) => {
+            const eye = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), eyeMat);
+            eye.position.set(ex, 1.01, 0.56);
+            const pup = new THREE.Mesh(new THREE.SphereGeometry(0.028, 6, 6), pupilMat);
+            pup.position.set(ex * 1.08, 1.01, 0.61);
+            group.add(eye, pup);
+          });
+
+          const tongue = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.02, 0.26), tongueMat);
+          tongue.position.set(0, 0.92, 0.80);
+          group.add(tongue);
+
+          // Tapered curled tail tip at rear
+          const tail = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.42, 8), bodyMat);
+          tail.position.set(0.32, 0.16, -0.52);
+          tail.rotation.x = -Math.PI / 2 + 0.2;
+          tail.rotation.z = -0.35;
+          group.add(tail);
+
+          return group;
+        },
+
+        createRatMesh(def) {
+          const group = new THREE.Group();
+          const bodyMat = new THREE.MeshStandardMaterial({ color: def.hex, roughness: 0.55, metalness: 0.05 });
+          const accentMat = new THREE.MeshStandardMaterial({ color: def.crazy ? 0xf59e0b : 0xfef3c7, roughness: 0.6 });
+          const pinkMat = new THREE.MeshStandardMaterial({ color: 0xf472b6, roughness: 0.5 });
+          const eyeMat = new THREE.MeshBasicMaterial({ color: 0x09090b });
+
+          // Plump oval rat body
+          const body = new THREE.Mesh(new THREE.SphereGeometry(0.50, 14, 12), bodyMat);
+          body.scale.set(0.82, 0.66, 1.24);
+          body.position.set(0, 0.42, -0.05);
+          body.castShadow = true;
+          group.add(body);
+
+          // Bandana / collar so crazy vs racing rats read clearly
+          const collar = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.075, 8, 16), accentMat);
+          collar.position.set(0, 0.48, 0.34);
+          collar.rotation.x = 0.25;
+          group.add(collar);
+
+          // Pointed head & snout facing +Z
+          const head = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.62, 12), bodyMat);
+          head.rotation.x = Math.PI / 2 + 0.12;
+          head.position.set(0, 0.52, 0.68);
+          head.castShadow = true;
+          group.add(head);
+
+          const nose = new THREE.Mesh(new THREE.SphereGeometry(0.075, 8, 8), pinkMat);
+          nose.position.set(0, 0.48, 0.98);
+          group.add(nose);
+
+          // Two big round pink-lined ears + beady eyes
+          [-0.22, 0.22].forEach((sx) => {
+            const ear = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.06, 12), bodyMat);
+            ear.rotation.x = Math.PI / 2 - 0.25;
+            ear.rotation.z = sx > 0 ? -0.22 : 0.22;
+            ear.position.set(sx, 0.78, 0.44);
+            ear.castShadow = true;
+            const inner = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.07, 10), pinkMat);
+            inner.rotation.copy(ear.rotation);
+            inner.position.set(sx, 0.78, 0.45);
+            group.add(ear, inner);
+
+            const eye = new THREE.Mesh(new THREE.SphereGeometry(0.052, 8, 8), eyeMat);
+            eye.position.set(sx * 0.65, 0.59, 0.68);
+            group.add(eye);
+          });
+
+          // Four little pink paws
+          [[-0.24, 0.32], [0.24, 0.32], [-0.26, -0.34], [0.26, -0.34]].forEach(([px, pz]) => {
+            const paw = new THREE.Mesh(new THREE.SphereGeometry(0.10, 8, 8), pinkMat);
+            paw.scale.set(1, 0.65, 1.35);
+            paw.position.set(px, 0.08, pz);
+            group.add(paw);
+          });
+
+          // Curving long pink rat tail behind
+          const tail1 = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.068, 0.56, 8), pinkMat);
+          tail1.rotation.x = Math.PI / 2 + 0.32;
+          tail1.position.set(0, 0.24, -0.78);
+          const tail2 = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.042, 0.44, 8), pinkMat);
+          tail2.rotation.x = Math.PI / 2 - 0.35;
+          tail2.position.set(0.06, 0.22, -1.16);
+          group.add(tail1, tail2);
+
+          return group;
+        },
+
+        createSquirrelMesh(def) {
+          const group = new THREE.Group();
+          const bodyMat = new THREE.MeshStandardMaterial({ color: def.hex, roughness: 0.65 });
+          const bellyMat = new THREE.MeshStandardMaterial({ color: def.crazy ? 0xf59e0b : 0xfef3c7, roughness: 0.7 });
+          const acornMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.65 });
+          const eyeMat = new THREE.MeshBasicMaterial({ color: 0x09090b });
+
+          // Plump woodland squirrel body
+          const body = new THREE.Mesh(new THREE.SphereGeometry(0.42, 12, 10), bodyMat);
+          body.scale.set(0.88, 0.92, 1.08);
+          body.position.set(0, 0.44, 0.08);
+          body.castShadow = true;
+          group.add(body);
+
+          const belly = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), bellyMat);
+          belly.scale.set(0.85, 0.95, 0.75);
+          belly.position.set(0, 0.42, 0.36);
+          group.add(belly);
+
+          // Head, cute snout, pointy tufted ears, eyes
+          const head = new THREE.Mesh(new THREE.SphereGeometry(0.28, 12, 10), bodyMat);
+          head.scale.set(0.98, 0.92, 1.08);
+          head.position.set(0, 0.82, 0.38);
+          head.castShadow = true;
+          group.add(head);
+
+          const nose = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), eyeMat);
+          nose.position.set(0, 0.80, 0.68);
+          group.add(nose);
+
+          [-0.14, 0.14].forEach((sx) => {
+            const ear = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.22, 6), bodyMat);
+            ear.position.set(sx, 1.08, 0.34);
+            ear.rotation.z = sx > 0 ? -0.18 : 0.18;
+            group.add(ear);
+
+            const eye = new THREE.Mesh(new THREE.SphereGeometry(0.048, 8, 8), eyeMat);
+            eye.position.set(sx * 1.15, 0.87, 0.58);
+            group.add(eye);
+          });
+
+          // Tiny front paws clutching a brown acorn + hind feet
+          const acorn = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 8), acornMat);
+          acorn.scale.set(0.85, 1.15, 0.85);
+          acorn.position.set(0, 0.45, 0.56);
+          group.add(acorn);
+
+          [[-0.22, 0.16], [0.22, 0.16]].forEach(([lx, lz]) => {
+            const foot = new THREE.Mesh(new THREE.SphereGeometry(0.13, 8, 8), bodyMat);
+            foot.scale.set(0.85, 0.55, 1.45);
+            foot.position.set(lx, 0.08, lz);
+            group.add(foot);
+          });
+
+          // Signature big fluffy S-curved bushy squirrel tail arching up behind!
+          const tailPuffs = [
+            [0, 0.32, -0.36, 0.22],
+            [0, 0.58, -0.52, 0.28],
+            [0, 0.88, -0.48, 0.31],
+            [0, 1.06, -0.28, 0.26]
+          ];
+          tailPuffs.forEach(([tx, ty, tz, r], idx) => {
+            const puff = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8), idx === 3 ? bellyMat : bodyMat);
+            puff.scale.set(0.85, 1.05, 1.05);
+            puff.position.set(tx, ty, tz);
+            puff.castShadow = true;
+            group.add(puff);
+          });
+
+          return group;
+        },
+
+        createManateeMesh(def) {
+          const group = new THREE.Group();
+          const bodyMat = new THREE.MeshStandardMaterial({ color: def.hex, roughness: 0.36, metalness: 0.08 });
+          const bandMat = new THREE.MeshStandardMaterial({ color: def.crazy ? 0xf59e0b : 0xe0f2fe, roughness: 0.45 });
+          const eyeMat = new THREE.MeshBasicMaterial({ color: 0x09090b });
+
+          // Chubby gentle streamlined sea-cow torso
+          const body = new THREE.Mesh(new THREE.SphereGeometry(0.52, 14, 12), bodyMat);
+          body.scale.set(0.92, 0.72, 1.38);
+          body.position.set(0, 0.42, 0.04);
+          body.castShadow = true;
+          group.add(body);
+
+          // Contrasting ribbon/saddle band
+          const band = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.08, 8, 18), bandMat);
+          band.scale.set(1.05, 0.85, 1);
+          band.position.set(0, 0.44, 0.05);
+          group.add(band);
+
+          // Broad gentle rounded snout & eyes facing +Z
+          const snout = new THREE.Mesh(new THREE.SphereGeometry(0.28, 12, 10), bodyMat);
+          snout.scale.set(1.12, 0.78, 1.05);
+          snout.position.set(0, 0.40, 0.74);
+          snout.castShadow = true;
+          group.add(snout);
+
+          [-0.18, 0.18].forEach((ex) => {
+            const eye = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 8), eyeMat);
+            eye.position.set(ex, 0.50, 0.82);
+            group.add(eye);
+          });
+
+          // Two soft rounded pectoral flippers
+          [-0.46, 0.46].forEach((fx) => {
+            const flip = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 8), bodyMat);
+            flip.scale.set(1.15, 0.34, 0.68);
+            flip.position.set(fx, 0.24, 0.34);
+            flip.rotation.z = fx > 0 ? -0.35 : 0.35;
+            flip.rotation.y = fx > 0 ? -0.35 : 0.35;
+            flip.castShadow = true;
+            group.add(flip);
+          });
+
+          // Iconic broad flat horizontal rounded paddle tail!
+          const tailStem = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.26, 0.38, 10), bodyMat);
+          tailStem.rotation.x = Math.PI / 2;
+          tailStem.position.set(0, 0.36, -0.68);
+          const paddle = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 0.10, 14), bodyMat);
+          paddle.scale.set(1.15, 1, 0.92);
+          paddle.position.set(0, 0.34, -0.96);
+          paddle.castShadow = true;
+          group.add(tailStem, paddle);
+
+          return group;
+        },
+
+        createRacerMesh(def, themeId = null) {
+          const id = themeId || this.themeId || 'desert';
+          if (id === 'aztec') return this.createSnakeMesh(def);
+          if (id === 'nyc') return this.createRatMesh(def);
+          if (id === 'forest') return this.createSquirrelMesh(def);
+          if (id === 'sea') return this.createManateeMesh(def);
+          return this.createCamelMesh(def);
+        },
+
+        rebuildRacersForTheme(themeId) {
+          CAMEL_DEFS.forEach((def) => {
+            const oldMesh = this.camelMeshes[def.id];
+            const mesh = this.createRacerMesh(def, themeId);
+            if (oldMesh) {
+              mesh.position.copy(oldMesh.position);
+              mesh.rotation.copy(oldMesh.rotation);
+              mesh.visible = oldMesh.visible;
+              this.scene.remove(oldMesh);
+              disposeObject(oldMesh);
+            } else {
+              const t = this.camelTargets[def.id];
+              if (t) {
+                mesh.position.set(t.x, t.y, t.z);
+                mesh.rotation.y = t.rotY;
+              }
+            }
+            this.scene.add(mesh);
+            this.camelMeshes[def.id] = mesh;
+          });
+        },
+
         buildCamels() {
           CAMEL_DEFS.forEach((def, idx) => {
-            const mesh = this.createCamelMesh(def);
+            const mesh = this.createRacerMesh(def, this.themeId);
             const sp = this.spaceCoords[idx % 16];
             mesh.position.set(sp.x, 0.22, sp.z);
             this.scene.add(mesh);
@@ -2537,7 +3562,7 @@
           Object.values(this.tileMeshes).forEach((grp) => {
             targets.push(...grp.children);
           });
-          const hits = this.raycaster.intersectObjects(targets, false);
+          const hits = this.raycaster.intersectObjects(targets, true);
           if (hits.length) {
             const u = hits[0].object.userData;
             if (u && u.clickKind) return { kind: u.clickKind, camelId: u.camelId, spaceIdx: u.spaceIdx, ownerId: u.ownerId, tileType: u.tileType };
@@ -2759,6 +3784,17 @@
               });
             }
           });
+
+          // Gently rising air bubbles in Under the Sea theme
+          if (this.seaBubbles && this.seaBubbles.length) {
+            for (let i = 0; i < this.seaBubbles.length; i++) {
+              const b = this.seaBubbles[i];
+              b.mesh.position.y += b.speed * dt;
+              if (b.mesh.position.y > b.maxY) b.mesh.position.y = 0.2;
+              b.mesh.position.x = b.baseX + Math.sin(timeSec * 1.4 + b.phase) * 0.28;
+              b.mesh.position.z = b.baseZ + Math.cos(timeSec * 1.2 + b.phase) * 0.28;
+            }
+          }
 
           // Pyramid rattle animation
           if (this.pyramidShakeT > 0) {

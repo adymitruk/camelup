@@ -440,3 +440,126 @@ async fn full_admin_lobby_play_replay_lifecycle() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(games["games"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn multi_human_same_screen_lifecycle() {
+    let h = TestHarness::new();
+
+    let (st, admin_cookies, _) = h
+        .req(
+            Method::POST,
+            "/api/admin/setup",
+            None,
+            Some(json!({ "password": "super-secret-password" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = admin_cookies.join("; ");
+
+    // Create a 3-seat human table with 2 seats claimed on THIS screen (Adam + Ben) and seat 2 open
+    let (st, host_cookies, created) = h
+        .req(
+            Method::POST,
+            "/api/admin/games",
+            Some(&admin_cookie),
+            Some(json!({
+                "label": "Pass and Play",
+                "name": "Adam",
+                "localPlayers": [
+                    { "seat": 0, "name": "Adam" },
+                    { "seat": 1, "name": "Ben" }
+                ],
+                "seats": 3,
+                "robots": 0,
+                "ttlHours": 24,
+                "turnTimeoutSec": 0
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let tid = created["tableId"].as_str().unwrap().to_string();
+    let tok = created["shareToken"].as_str().unwrap().to_string();
+    let cookie = format!("{}; {}", admin_cookie, host_cookies.join("; "));
+    assert_eq!(created["view"]["you"]["seats"].as_array().unwrap().len(), 2);
+    assert_eq!(created["view"]["seats"][0]["name"], "Adam");
+    assert_eq!(created["view"]["seats"][1]["name"], "Ben");
+    assert_eq!(created["view"]["seats"][2]["name"], "");
+
+    // Claim seat 2 on the same screen via POST /api/join (addLocal: true)
+    let (st, _, joined3) = h
+        .req(
+            Method::POST,
+            "/api/join",
+            Some(&cookie),
+            Some(json!({ "tableId": tid, "token": tok, "seat": 2, "name": "Cara", "addLocal": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(joined3["you"]["seats"].as_array().unwrap().len(), 3);
+    assert_eq!(joined3["seats"][2]["name"], "Cara");
+
+    // Step out of seat 2 via POST /api/lobby/unseat (SEAT_VACATED) -> seats 0 & 1 stay intact!
+    let (st, _, unseated) = h
+        .req(
+            Method::POST,
+            "/api/lobby/unseat",
+            Some(&cookie),
+            Some(json!({ "tableId": tid, "seat": 2 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unseated["you"]["seats"].as_array().unwrap().len(), 2);
+    assert_eq!(unseated["seats"][2]["name"], "");
+
+    // Remove empty seat 2 so it's a pure 2-human same-screen game
+    let (st, _, _) = h
+        .req(
+            Method::POST,
+            "/api/lobby/remove",
+            Some(&cookie),
+            Some(json!({ "tableId": tid, "seat": 2 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Start the race -> both Adam and Ben are human players under the same screen session
+    let (st, _, started) = h
+        .req(
+            Method::POST,
+            "/api/start",
+            Some(&cookie),
+            Some(json!({ "tableId": tid })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(started["state"]["players"][0]["name"], "Adam");
+    assert_eq!(started["state"]["players"][0]["isAI"], false);
+    assert_eq!(started["state"]["players"][1]["name"], "Ben");
+    assert_eq!(started["state"]["players"][1]["isAI"], false);
+    assert_eq!(started["canPause"], true);
+
+    // Take turn 1 for Adam (seat 0), then turn 2 for Ben (seat 1) using the SAME screen cookie!
+    assert_eq!(started["state"]["currentPlayerIdx"], 0);
+    let (st, _, after_p1) = h
+        .req(
+            Method::POST,
+            "/api/action",
+            Some(&cookie),
+            Some(json!({ "tableId": tid, "action": { "type": "SHAKE" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_p1["state"]["currentPlayerIdx"], 1);
+    assert_eq!(after_p1["you"]["isCurrent"], true);
+
+    let (st, _, after_p2) = h
+        .req(
+            Method::POST,
+            "/api/action",
+            Some(&cookie),
+            Some(json!({ "tableId": tid, "action": { "type": "LEG_BET", "camelId": "blue" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_p2["state"]["currentPlayerIdx"], 0);
+}

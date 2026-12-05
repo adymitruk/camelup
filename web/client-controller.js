@@ -311,9 +311,12 @@
         renamingSeat: null,
         pendingRenameCommit: null,
         chosenSeat: undefined,
+        chosenSeats: [],
+        multiSeatNames: {},
         createSeats: 4,
         createRobots: 1,
         createBotLevels: ['hard', 'hard', 'hard', 'hard'],
+        createLocalHumans: {},
 
         // Inline non-obscuring action tray state
         inlineMode: null,        // null | 'legBet' | 'desert' | 'raceBet'
@@ -567,31 +570,95 @@
         }
       }
 
+      function renderPickerSelectionUI(isAddingLocal) {
+        const seats = (State.chosenSeats || []).slice().sort((a, b) => a - b);
+        State.chosenSeat = seats.length ? seats[0] : undefined;
+        const singleWrap = $('single-seat-name-wrap');
+        const multiWrap = $('multi-seat-names');
+        if (seats.length > 1) {
+          if (singleWrap) singleWrap.classList.add('hidden');
+          if (multiWrap) {
+            multiWrap.classList.remove('hidden');
+            multiWrap.innerHTML = '';
+            const saved = localStorage.getItem('camelup_v2_name') || '';
+            seats.forEach((seat, idx) => {
+              const ch = characterOf(seat);
+              if (!State.multiSeatNames[seat]) {
+                State.multiSeatNames[seat] = (idx === 0 && !isAddingLocal && saved)
+                  ? saved
+                  : (idx === 0 && $('player-name-input').value.trim()) || `Player ${seat + 1}`;
+              }
+              const row = document.createElement('div');
+              row.className = 'flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-black/35 border border-amber-500/25';
+              const tag = document.createElement('span');
+              tag.className = 'text-xs font-semibold shrink-0';
+              tag.style.color = ch.color;
+              tag.textContent = `${ch.icon} ${ch.name}`;
+              const inp = document.createElement('input');
+              inp.type = 'text';
+              inp.maxLength = 16;
+              inp.value = State.multiSeatNames[seat];
+              inp.placeholder = `Name for ${ch.name}`;
+              inp.dataset.multiSeatName = String(seat);
+              inp.className = 'flex-1 min-w-0 px-2.5 py-1 rounded-lg bg-stone-950/90 border border-amber-500/35 text-xs text-amber-100 focus:outline-none focus:border-amber-400';
+              inp.oninput = () => { State.multiSeatNames[seat] = inp.value; };
+              inp.onkeydown = (e) => { if (e.key === 'Enter') joinTable(); };
+              row.append(tag, inp);
+              multiWrap.appendChild(row);
+            });
+          }
+        } else {
+          if (singleWrap) singleWrap.classList.remove('hidden');
+          if (multiWrap) {
+            multiWrap.classList.add('hidden');
+            multiWrap.innerHTML = '';
+          }
+        }
+        const joinBtn = $('join-btn');
+        if (joinBtn) {
+          joinBtn.disabled = seats.length === 0;
+          if (seats.length > 1) {
+            joinBtn.innerHTML = `<span>🐪</span> Join as ${seats.length} Characters (This Screen)`;
+          } else if (seats.length === 1) {
+            const ch = characterOf(seats[0]);
+            joinBtn.innerHTML = isAddingLocal
+              ? `<span>➕</span> Play ${ch.icon} ${ch.name} on This Screen`
+              : `<span>🐪</span> Join as ${ch.icon} ${ch.name}`;
+          } else {
+            joinBtn.innerHTML = '<span>🐪</span> Join as Character';
+          }
+        }
+      }
+
       function renderCharacterPicker(info, isAddingLocal = false, isLiveUpdate = false) {
         const rows = [...(info.seats || [])].sort((a, b) => a.seat - b.seat);
         const free = rows.filter((r) => r.kind === 'human' && !r.name);
-        const prevChoice = State.chosenSeat;
+        const freeIds = new Set(free.map((r) => r.seat));
+        const prevSelected = isLiveUpdate ? (State.chosenSeats || []) : [];
 
-        // If another player just claimed the character we had highlighted, notify clearly!
-        if (isLiveUpdate && prevChoice !== undefined) {
-          const prevRow = rows.find((r) => r.seat === prevChoice);
-          if (prevRow && prevRow.kind === 'human' && prevRow.name && !prevRow.mine) {
-            showToast(`${prevRow.name} just chose ${characterOf(prevChoice).name}!`, 'info');
-          }
+        // If another player just claimed a character we had highlighted, notify clearly!
+        if (isLiveUpdate && prevSelected.length) {
+          prevSelected.forEach((s) => {
+            const prevRow = rows.find((r) => r.seat === s);
+            if (prevRow && prevRow.kind === 'human' && prevRow.name && !prevRow.mine) {
+              showToast(`${prevRow.name} just chose ${characterOf(s).name}!`, 'info');
+            }
+          });
         }
 
         $('gate-subtitle').textContent = isAddingLocal
-          ? 'Pick another character on this screen'
-          : (info.phase === 'lobby' ? 'Choose your character (live synced)' : (info.phase === 'playing' ? 'Race in progress — watch live!' : 'Race finished'));
+          ? 'Pick 1 or more open characters to play on this screen'
+          : (info.phase === 'lobby' ? 'Choose 1 or more characters for this screen' : (info.phase === 'playing' ? 'Race in progress — watch live!' : 'Race finished'));
         $('invite-title').textContent = info.label || 'Camel Up Table';
         $('invite-label').textContent = `${rows.length} seats · ${info.aiCount} robot${info.aiCount === 1 ? '' : 's'} · ${formatExpiry(info.tokenExpiresAt)}`;
 
         const grid = $('seat-grid');
         grid.innerHTML = '';
 
-        // Keep previously selected character if it is still open; otherwise auto-select the first open seat
-        const prevStillOpen = prevChoice !== undefined && free.some((r) => r.seat === prevChoice);
-        State.chosenSeat = prevStillOpen ? prevChoice : (free.length ? free[0].seat : undefined);
+        // Preserve still-open selected characters; otherwise auto-select the first open seat
+        const kept = prevSelected.filter((s) => freeIds.has(s));
+        State.chosenSeats = kept.length ? kept : (free.length ? [free[0].seat] : []);
+        State.chosenSeat = State.chosenSeats[0];
 
         rows.forEach((row) => {
           const ch = characterOf(row.seat);
@@ -610,22 +677,29 @@
             btn.className = `${base} bg-black/30 border-amber-500/15 taken`;
             btn.disabled = true;
             btn.innerHTML = `<div class="flex items-center justify-between text-[10px] uppercase tracking-wider" style="color:${ch.color}">
-                <span>${ch.icon} ${ch.name}</span><span>${row.mine ? 'yours' : (row.isHost ? '👑 host' : 'taken')}</span></div>
+                <span>${ch.icon} ${ch.name}</span><span>${row.mine ? 'this screen' : (row.isHost ? '👑 host' : 'taken')}</span></div>
               <div class="text-xs font-semibold text-amber-100/75 truncate">${row.isHost ? '👑 ' : ''}${esc(row.name)}</div>`;
           } else {
+            const syncBtnVisual = () => {
+              const selected = State.chosenSeats.includes(row.seat);
+              btn.classList.toggle('mine', selected);
+              btn.innerHTML = `<div class="flex items-center justify-between text-[10px] uppercase tracking-wider font-bold" style="color:${ch.color}">
+                  <span>${ch.icon} ${ch.name}</span><span>${selected ? '✓ SELECTED' : 'OPEN'}</span></div>
+                <div class="text-sm font-bold ${selected ? 'text-emerald-200' : 'text-amber-100'}">${selected ? 'Playing here' : 'Tap to add'}</div>`;
+            };
             btn.className = `${base} bg-amber-500/10 hover:bg-amber-500/25 border-amber-400/35 cursor-pointer`;
-            btn.innerHTML = `<div class="flex items-center justify-between text-[10px] uppercase tracking-wider font-bold" style="color:${ch.color}">
-                <span>${ch.icon} ${ch.name}</span><span>OPEN</span></div>
-              <div class="text-sm font-bold text-amber-100">Choose</div>`;
             btn.dataset.seat = String(row.seat);
+            syncBtnVisual();
             btn.addEventListener('click', () => {
-              grid.querySelectorAll('.seat-btn').forEach((b) => b.classList.remove('mine'));
-              btn.classList.add('mine');
-              State.chosenSeat = row.seat;
+              const idx = State.chosenSeats.indexOf(row.seat);
+              if (idx !== -1) {
+                if (State.chosenSeats.length > 1) State.chosenSeats.splice(idx, 1);
+              } else {
+                State.chosenSeats.push(row.seat);
+              }
+              syncBtnVisual();
+              renderPickerSelectionUI(isAddingLocal);
             });
-            if (State.chosenSeat === row.seat) {
-              btn.classList.add('mine');
-            }
           }
           grid.appendChild(btn);
         });
@@ -636,10 +710,8 @@
 
         const canJoin = info.phase === 'lobby' && free.length > 0;
         $('join-btn').classList.toggle('hidden', !canJoin);
-        $('join-btn').disabled = !canJoin;
-        $('join-btn').innerHTML = isAddingLocal
-          ? '<span>➕</span> Add Local Character'
-          : '<span>🐪</span> Join as Character';
+        if (canJoin) renderPickerSelectionUI(isAddingLocal);
+        else $('join-btn').disabled = true;
 
         // Anyone with the link who missed a spot (or arrives mid-race) can watch!
         const canWatch = !isAddingLocal && (info.phase !== 'lobby' || free.length === 0);
@@ -667,29 +739,43 @@
       }
 
       async function joinTable() {
-        const chosen = State.chosenSeat;
-        const name = $('player-name-input').value.trim() || characterOf(chosen || 0).name;
-        if (!State.addingLocal) localStorage.setItem('camelup_v2_name', name);
+        const seats = (State.chosenSeats && State.chosenSeats.length)
+          ? State.chosenSeats.slice().sort((a, b) => a - b)
+          : (State.chosenSeat != null ? [State.chosenSeat] : []);
+        if (!seats.length) return;
         $('join-btn').disabled = true;
         try {
           const tok = State.inviteToken || shareToken();
-          const view = await api('api/join', {
-            method: 'POST',
-            body: {
-              name,
-              seat: chosen,
-              token: tok,
-              tableId: State.tableId,
-              addLocal: !!State.addingLocal
-            }
-          });
+          let lastView = null;
+          const joinedNames = [];
+          for (let i = 0; i < seats.length; i++) {
+            const seat = seats[i];
+            const rawName = seats.length > 1
+              ? (State.multiSeatNames[seat] || '')
+              : $('player-name-input').value;
+            const name = rawName.trim() || characterOf(seat).name;
+            if (i === 0 && !State.addingLocal) localStorage.setItem('camelup_v2_name', name);
+            lastView = await api('api/join', {
+              method: 'POST',
+              body: {
+                name,
+                seat,
+                token: tok,
+                tableId: State.tableId,
+                addLocal: i > 0 || !!State.addingLocal
+              }
+            });
+            State.tableId = lastView.tableId;
+            joinedNames.push(`${name} (${characterOf(seat).name})`);
+          }
           stopPickerPoll();
           State.addingLocal = false;
-          State.tableId = view.tableId;
-          if (view.shareToken) setUrlToken(view.shareToken);
+          State.chosenSeats = [];
+          State.multiSeatNames = {};
+          if (lastView && lastView.shareToken) setUrlToken(lastView.shareToken);
           startHeartbeat();
-          enterTable(view);
-          showToast(`${name} joined as ${characterOf(chosen || 0).name}!`, 'success');
+          if (lastView) enterTable(lastView);
+          showToast(`Joined: ${joinedNames.join(', ')}`, 'success');
         } catch (err) {
           $('join-error').textContent = err.message;
           $('join-error').classList.remove('hidden');
@@ -1535,17 +1621,35 @@
               editBtn.type = 'button';
               editBtn.className = 'px-1.5 py-0.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-[10px]';
               editBtn.textContent = '✏️';
-              editBtn.title = 'Rename your character';
+              editBtn.title = 'Rename this character';
               editBtn.onclick = () => openInlineRename(el, row.seat, row.name);
               colAction.appendChild(editBtn);
+
+              const myCount = sortedSeats.filter((r) => r.sid && r.sid === view.you.sid).length;
+              if (!isHostRow || myCount > 1) {
+                const unseatBtn = document.createElement('button');
+                unseatBtn.type = 'button';
+                unseatBtn.className = 'px-1.5 py-0.5 rounded-lg bg-stone-800 hover:bg-rose-900/60 text-amber-200/80 hover:text-rose-200 text-[10px]';
+                unseatBtn.textContent = '↩';
+                unseatBtn.title = 'Step out of this seat';
+                unseatBtn.dataset.unseat = String(row.seat);
+                unseatBtn.onclick = () => lobbyUnseat(row.seat);
+                colAction.appendChild(unseatBtn);
+              }
             }
           } else {
             el.classList.add('bg-black/25', 'border-dashed', 'border-amber-500/25');
             colName.innerHTML = `<span class="w-1.5 h-1.5 rounded-full shrink-0 bg-amber-500/35"></span>
               <span class="w-4 text-center shrink-0 text-xs sm:text-sm">${ch.icon}</span>
               <span class="text-xs sm:text-sm text-amber-200/70 truncate">${ch.name} — open seat</span>`;
-            colRole.classList.add('text-amber-300/55');
-            colRole.textContent = 'waiting';
+            const claimBtn = document.createElement('button');
+            claimBtn.type = 'button';
+            claimBtn.className = 'w-full px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/40 text-[10px] font-bold uppercase tracking-wider cursor-pointer';
+            claimBtn.textContent = '+ Play here';
+            claimBtn.dataset.claimSeat = String(row.seat);
+            claimBtn.title = 'Control this human player on this screen';
+            claimBtn.onclick = () => openInlineClaim(el, row.seat);
+            colRole.appendChild(claimBtn);
           }
 
           if (isHost && row.sid && row.sid !== view.you.sid) {
@@ -1578,7 +1682,7 @@
         // Mixed local + remote: let this screen claim additional open characters!
         const addLocalBtn = $('add-local-player-btn');
         if (addLocalBtn) {
-          addLocalBtn.classList.toggle('hidden', openHumans === 0 || view.you.spectating);
+          addLocalBtn.classList.toggle('hidden', openHumans === 0);
         }
 
         $('lobby-invite-link').value = buildInviteUrl(view.shareToken);
@@ -1598,7 +1702,9 @@
           $('start-game-btn').disabled = st.seats.length < 2;
           $('host-hint').textContent = st.seats.length < 2
             ? 'Add at least 2 seats to start.'
-            : `${st.seats.length} seats ready. Share the link above or start now!`;
+            : (openHumans > 0
+              ? `${openHumans} open human seat${openHumans === 1 ? '' : 's'} — tap "+ Play here" to play on this screen, share the link, or Start to fill with a bot.`
+              : `${st.seats.length} seats ready. Share the link above or start now!`);
         }
       }
 
@@ -1610,6 +1716,84 @@
       async function lobbyRemove(seat) {
         try { render(await api('api/lobby/remove', { method: 'POST', body: { tableId: State.tableId, seat } })); }
         catch (err) { showToast(err.message, 'error'); }
+      }
+
+      async function lobbyUnseat(seat) {
+        try {
+          render(await api('api/lobby/unseat', { method: 'POST', body: { tableId: State.tableId, seat } }));
+          showToast('Stepped out of seat.', 'info');
+        } catch (err) { showToast(err.message, 'error'); }
+      }
+
+      function openInlineClaim(rowEl, seat) {
+        const ch = characterOf(seat);
+        State.renamingSeat = seat;
+        rowEl.innerHTML = '';
+        rowEl.style.display = 'flex';
+        rowEl.style.gridTemplateColumns = '';
+        rowEl.classList.add('items-center', 'gap-1.5');
+        const badge = document.createElement('span');
+        badge.className = 'text-xs font-semibold shrink-0';
+        badge.style.color = ch.color;
+        badge.textContent = ch.icon;
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.value = `Player ${seat + 1}`;
+        inp.maxLength = 16;
+        inp.placeholder = `Name for ${ch.name}`;
+        inp.dataset.claimInput = String(seat);
+        inp.className = 'flex-1 min-w-0 px-2 py-1 rounded-lg bg-stone-950 border border-emerald-400/60 text-xs text-amber-100 focus:outline-none';
+        const save = document.createElement('button');
+        save.type = 'button';
+        save.dataset.claimConfirm = String(seat);
+        save.className = 'px-2.5 py-1 rounded-lg bg-emerald-500/35 hover:bg-emerald-500/55 text-emerald-100 text-xs font-semibold shrink-0';
+        save.textContent = 'Join';
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'px-1.5 py-1 rounded-lg bg-stone-800 hover:bg-stone-700 text-amber-200 text-xs shrink-0';
+        cancel.textContent = '✕';
+
+        let submitted = false;
+        const finish = (view) => {
+          State.renamingSeat = null;
+          State.pendingRenameCommit = null;
+          if (view) render(view);
+          else if (State.view) render(State.view);
+        };
+
+        const submit = async () => {
+          if (submitted) return;
+          submitted = true;
+          const name = inp.value.trim() || ch.name;
+          try {
+            const view = await api('api/join', {
+              method: 'POST',
+              body: {
+                seat,
+                name,
+                token: State.inviteToken || shareToken(),
+                tableId: State.tableId,
+                addLocal: true
+              }
+            });
+            showToast(`${name} joined as ${ch.name} (this screen)!`, 'success');
+            finish(view);
+          } catch (err) {
+            showToast(err.message, 'error');
+            finish(null);
+          }
+        };
+
+        State.pendingRenameCommit = submit;
+        save.onclick = submit;
+        cancel.onclick = () => { submitted = true; finish(null); };
+        inp.onkeydown = (e) => {
+          if (e.key === 'Enter') submit();
+          if (e.key === 'Escape') { submitted = true; finish(null); }
+        };
+        rowEl.append(badge, inp, save, cancel);
+        inp.focus();
+        inp.select();
       }
 
       function openInlineRename(rowEl, seat, currentName, onDone = null) {
@@ -1987,9 +2171,16 @@
         if (State.inlineMode === 'legBet') { closeInlineTray(); return; }
         const st = State.view && State.view.state;
         if (!st) return;
+        const activePrefix = (() => {
+          const me = myPlayer(st);
+          const mySeats = (State.view && State.view.you && State.view.you.seats || []).length;
+          if (!me || mySeats <= 1) return '';
+          const ch = characterOf(me.seat != null ? me.seat : 0);
+          return `${ch.icon} ${me.name} · `;
+        })();
         closeInlineTray();
         State.inlineMode = 'legBet';
-        $('inline-tray-title').textContent = '🎟️ Leg Bet (or click any 3D card stack on the board)';
+        $('inline-tray-title').textContent = `🎟️ ${activePrefix}Leg Bet (or click any 3D card stack on the board)`;
         const body = $('inline-tray-body');
         body.innerHTML = '';
 
@@ -2024,11 +2215,15 @@
           }
         });
 
+        const mySeatsCount = (State.view && State.view.you && State.view.you.seats || []).length;
+        const activePrefix = (me && mySeatsCount > 1)
+          ? `${characterOf(me.seat != null ? me.seat : 0).icon} ${me.name} · `
+          : '';
         closeInlineTray();
         State.inlineMode = 'desert';
         $('inline-tray-title').textContent = myTileSpace !== null
-          ? `📣 Move or flip your ${myTileType === 'oasis' ? 'Cheer (+1)' : 'Boo (−1)'} tile from S${myTileSpace + 1} — click a glowing space`
-          : '📣 Place Cheer (+1) or Boo (−1) — click a glowing space on the 3D board';
+          ? `📣 ${activePrefix}Move or flip your ${myTileType === 'oasis' ? 'Cheer (+1)' : 'Boo (−1)'} tile from S${myTileSpace + 1} — click a glowing space`
+          : `📣 ${activePrefix}Place Cheer (+1) or Boo (−1) — click a glowing space on the 3D board`;
         const body = $('inline-tray-body');
         body.innerHTML = '';
 
@@ -2105,10 +2300,14 @@
         const st = State.view && State.view.state;
         const me = st && myPlayer(st);
         if (!me) return;
+        const mySeatsCount = (State.view && State.view.you && State.view.you.seats || []).length;
+        const activePrefix = (me && mySeatsCount > 1)
+          ? `${characterOf(me.seat != null ? me.seat : 0).icon} ${me.name} · `
+          : '';
         closeInlineTray();
         State.inlineMode = 'raceBet';
         const left = me.raceCardsLeft == null ? 5 : me.raceCardsLeft;
-        $('inline-tray-title').textContent = `🏆 Finish Bet — ${left}/5 cards left (duplicates allowed)`;
+        $('inline-tray-title').textContent = `🏆 ${activePrefix}Finish Bet — ${left}/5 cards left (duplicates allowed)`;
         const body = $('inline-tray-body');
         body.innerHTML = '';
 
@@ -2546,6 +2745,64 @@
         $('robots-value').textContent = String(State.createRobots);
         while (State.createBotLevels.length < State.createRobots) State.createBotLevels.push('hard');
 
+        // Extra human seats (seat 1..humanCount-1) that can optionally be claimed on THIS screen
+        const humanCount = Math.max(1, State.createSeats - State.createRobots);
+        const hWrap = $('admin-human-seats-wrap');
+        const hList = $('admin-human-seats');
+        if (hWrap && hList) {
+          hWrap.classList.toggle('hidden', humanCount <= 1);
+          hList.innerHTML = '';
+          for (let seat = 1; seat < humanCount; seat++) {
+            const ch = characterOf(seat);
+            if (!State.createLocalHumans[seat]) {
+              State.createLocalHumans[seat] = { enabled: false, name: '' };
+            }
+            const entry = State.createLocalHumans[seat];
+            const row = document.createElement('div');
+            row.className = 'flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-400/20';
+
+            const chkWrap = document.createElement('label');
+            chkWrap.className = 'flex items-center gap-1.5 text-xs text-emerald-200 font-medium shrink-0 cursor-pointer';
+            const chk = document.createElement('input');
+            chk.type = 'checkbox';
+            chk.checked = !!entry.enabled;
+            chk.dataset.createHumanToggle = String(seat);
+            chk.className = 'accent-emerald-400 cursor-pointer';
+            const tag = document.createElement('span');
+            tag.textContent = `${ch.icon} ${ch.name}`;
+            chkWrap.append(chk, tag);
+
+            const inp = document.createElement('input');
+            inp.type = 'text';
+            inp.maxLength = 16;
+            inp.value = entry.name || '';
+            inp.placeholder = 'Open for link, or name to play here';
+            inp.dataset.createHumanName = String(seat);
+            inp.className = 'flex-1 min-w-0 px-2 py-1 rounded-lg bg-stone-950 border border-emerald-400/30 text-xs text-amber-100 placeholder-amber-200/35 focus:outline-none focus:border-emerald-400';
+
+            chk.onchange = () => {
+              entry.enabled = chk.checked;
+              if (chk.checked && !inp.value.trim()) {
+                entry.name = `Player ${seat + 1}`;
+                inp.value = entry.name;
+              }
+            };
+            inp.oninput = () => {
+              entry.name = inp.value;
+              if (inp.value.trim()) {
+                entry.enabled = true;
+                chk.checked = true;
+              } else {
+                entry.enabled = false;
+                chk.checked = false;
+              }
+            };
+
+            row.append(chkWrap, inp);
+            hList.appendChild(row);
+          }
+        }
+
         const wrap = $('admin-bot-levels-wrap');
         const list = $('admin-bot-levels');
         if (!wrap || !list) return;
@@ -2585,9 +2842,33 @@
           const botDifficulty = botDifficulties[0] || 'hard';
           if (joinAsHost && typedName) localStorage.setItem('camelup_v2_name', typedName);
 
+          const humanCount = Math.max(1, State.createSeats - State.createRobots);
+          const localPlayers = [];
+          if (joinAsHost) {
+            localPlayers.push({ seat: 0, name });
+            for (let seat = 1; seat < humanCount; seat++) {
+              const entry = State.createLocalHumans[seat];
+              if (entry && entry.enabled) {
+                const nm = (entry.name || '').trim() || `Player ${seat + 1}`;
+                localPlayers.push({ seat, name: nm });
+              }
+            }
+          }
+
           const res = await api('api/admin/games', {
             method: 'POST',
-            body: { label, name: joinAsHost ? name : '', seats: State.createSeats, robots: State.createRobots, ttlHours, turnTimeoutSec, botDifficulty, botDifficulties, joinAsHost }
+            body: {
+              label,
+              name: joinAsHost ? name : '',
+              localPlayers,
+              seats: State.createSeats,
+              robots: State.createRobots,
+              ttlHours,
+              turnTimeoutSec,
+              botDifficulty,
+              botDifficulties,
+              joinAsHost
+            }
           });
 
           const url = buildInviteUrl(res.shareToken);

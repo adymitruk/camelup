@@ -620,6 +620,35 @@ pub fn apply(prev_state: &State, event: &GameEvent) -> State {
             push_log(&mut state, format!("Seat {} removed.", seat + 1));
         }
 
+        "SEAT_VACATED" => {
+            let seat = p.get("seat").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let mut left_name = None;
+            if let Some(row) = state.seats.iter_mut().find(|s| s.seat == seat && s.kind == SeatKind::Human) {
+                if row.sid.is_some() {
+                    left_name = Some(row.name.clone());
+                    row.sid = None;
+                    row.pid = None;
+                    row.name.clear();
+                }
+            }
+            if let Some(name) = left_name {
+                // Only reassign host_sid if the host no longer holds any seat
+                let host_still_seated = state.host_sid.as_deref().map(|hs| {
+                    state.seats.iter().any(|s| s.kind == SeatKind::Human && s.sid.as_deref() == Some(hs))
+                }).unwrap_or(false);
+                if !host_still_seated {
+                    state.host_sid = state
+                        .seats
+                        .iter()
+                        .find(|s| s.kind == SeatKind::Human && s.sid.is_some())
+                        .and_then(|s| s.sid.clone());
+                }
+                recompute_seats(&mut state);
+                let disp = if name.is_empty() { format!("Seat {}", seat + 1) } else { name };
+                push_log(&mut state, format!("{disp} stepped out of seat {}.", seat + 1));
+            }
+        }
+
         "PLAYER_LEFT" => {
             let pid = p.get("pid").and_then(Value::as_str);
             let sid = p.get("sid").and_then(Value::as_str);

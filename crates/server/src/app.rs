@@ -592,14 +592,22 @@ impl AppState {
         } else {
             None
         };
-        let human_players: Vec<_> = st.players.iter().filter(|p| !p.is_ai).collect();
+        let human_sids: HashSet<&str> = st
+            .players
+            .iter()
+            .filter(|p| !p.is_ai && !p.sid.is_empty())
+            .map(|p| p.sid.as_str())
+            .collect();
+        let solo_sid = if human_sids.len() == 1 {
+            human_sids.iter().next().copied()
+        } else {
+            None
+        };
         let can_pause = st.phase == Phase::Playing
             && !st.game_over
             && !st.race_finished
-            && human_players.len() == 1
-            && (is_admin
-                || is_host(st, sid)
-                || sid == Some(human_players[0].sid.as_str()));
+            && solo_sid.is_some()
+            && (is_admin || is_host(st, sid) || sid == solo_sid);
 
         let recent_events: Vec<Value> = d
             .recent_events
@@ -762,6 +770,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/lobby/timer", post(lobby_set_timer))
         .route("/api/lobby/bot-difficulty", post(lobby_set_bot_difficulty))
         .route("/api/lobby/rename", post(lobby_rename))
+        .route("/api/lobby/unseat", post(lobby_unseat_player))
         .route("/api/lobby/revoke", post(lobby_revoke_player))
         .route("/api/heartbeat", post(heartbeat))
         .route("/api/state", get(get_state))
@@ -1666,6 +1675,65 @@ async fn lobby_rename(
     )
 }
 
+async fn lobby_unseat_player(
+    AxumState(app): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let body = match parse_body(raw_body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sess = app.player_session(&headers);
+    let admin = app.admin_session(&headers).is_some();
+    let Some(table_id) = body
+        .get("tableId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| sess.as_ref().map(|s| s.table_id.clone()))
+    else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "Not seated at a table." }));
+    };
+    let Some(d) = app.store.load(&table_id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+    };
+    if d.state.phase != Phase::Lobby {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "Cannot vacate a seat once the race has started." }),
+        );
+    }
+    let seat = body
+        .get("seat")
+        .and_then(Value::as_u64)
+        .unwrap_or(usize::MAX as u64) as usize;
+    let Some(row) = d
+        .state
+        .seats
+        .iter()
+        .find(|s| s.seat == seat && s.kind == SeatKind::Human && s.sid.is_some())
+    else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Seated player not found." }));
+    };
+    let sid = sess.as_ref().map(|s| s.sid.as_str());
+    let owns = sid.is_some() && row.sid.as_deref() == sid;
+    if !owns && !admin && !is_host(&d.state, sid) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "You can only vacate your own seat." }),
+        );
+    }
+    let _ = app.append(
+        &table_id,
+        GameEvent::new("SEAT_VACATED", json!({ "seat": seat })),
+        sid.unwrap_or("admin"),
+    );
+    json_resp(
+        StatusCode::OK,
+        app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
+    )
+}
+
 async fn lobby_revoke_player(
     AxumState(app): AxumState<Arc<AppState>>,
     headers: HeaderMap,
@@ -2075,15 +2143,22 @@ async fn toggle_pause(
             json!({ "error": "Pause is only available while a race is in progress." }),
         );
     }
-    let human_players: Vec<_> = d.state.players.iter().filter(|p| !p.is_ai).collect();
-    if human_players.len() != 1 {
+    let human_sids: HashSet<&str> = d
+        .state
+        .players
+        .iter()
+        .filter(|p| !p.is_ai && !p.sid.is_empty())
+        .map(|p| p.sid.as_str())
+        .collect();
+    if human_sids.len() != 1 {
         return json_resp(
             StatusCode::CONFLICT,
-            json!({ "error": "Pause is only available when there is only 1 human player." }),
+            json!({ "error": "Pause is only available when all human players are on one screen." }),
         );
     }
+    let solo_sid = human_sids.iter().next().copied();
     let sid = sess.as_ref().map(|s| s.sid.as_str());
-    let is_solo_human = sid == Some(human_players[0].sid.as_str());
+    let is_solo_human = sid.is_some() && sid == solo_sid;
     if !admin && !is_host(&d.state, sid) && !is_solo_human {
         return json_resp(
             StatusCode::FORBIDDEN,
@@ -2096,11 +2171,13 @@ async fn toggle_pause(
         .and_then(Value::as_bool)
         .unwrap_or(!d.state.paused);
     if desired != d.state.paused {
-        let actor_name = if is_solo_human {
-            human_players[0].name.clone()
-        } else {
-            "Host".to_string()
-        };
+        let actor_name = d
+            .state
+            .players
+            .iter()
+            .find(|p| !p.is_ai && Some(p.sid.as_str()) == solo_sid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Host".to_string());
         let ev_type = if desired { "GAME_PAUSED" } else { "GAME_RESUMED" };
         let _ = app.append(
             &table_id,
@@ -2449,62 +2526,93 @@ async fn admin_create_game(
         .map(|s| s.sid.clone())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| random_hex(9));
-    let join_as_host = body
+    let want_join = body
         .get("joinAsHost")
         .and_then(Value::as_bool)
-        .unwrap_or(true)
-        && !host_name.is_empty();
-
-    let mut seat_start = 0usize;
-    if join_as_host {
-        let _ = app.append(
-            &table_id,
-            GameEvent::new(
-                "PLAYER_JOINED",
-                json!({
-                    "seat": 0,
-                    "sid": sid,
-                    "pid": format!("p-0-{}", random_hex(3)),
-                    "name": host_name,
-                }),
-            ),
-            &sid,
-        );
-        seat_start = 1;
-    }
+        .unwrap_or(true);
 
     let human_target = seat_count - robot_count;
-    for seat in seat_start..seat_count {
+    let mut local_map: HashMap<usize, String> = HashMap::new();
+    if want_join {
+        if let Some(arr) = body.get("localPlayers").and_then(Value::as_array) {
+            for (idx, item) in arr.iter().enumerate() {
+                let (seat_idx, raw_name) = if let Some(s) = item.as_str() {
+                    (idx, s)
+                } else if let Some(obj) = item.as_object() {
+                    let s_idx = obj
+                        .get("seat")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(idx);
+                    let nm = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                    (s_idx, nm)
+                } else {
+                    continue;
+                };
+                let cleaned = sanitize_name(raw_name);
+                if seat_idx < human_target && !cleaned.is_empty() {
+                    local_map.insert(seat_idx, cleaned);
+                }
+            }
+        }
+        if local_map.is_empty() && !host_name.is_empty() && human_target > 0 {
+            local_map.insert(0, host_name.clone());
+        }
+    }
+    let join_as_host = !local_map.is_empty();
+
+    for seat in 0..seat_count {
         let is_bot = seat >= human_target;
-        let bot_idx = seat.saturating_sub(human_target);
-        let ai_name = if is_bot {
-            AI_NAMES[bot_idx % AI_NAMES.len()]
+        if !is_bot {
+            if let Some(local_name) = local_map.get(&seat) {
+                let _ = app.append(
+                    &table_id,
+                    GameEvent::new(
+                        "PLAYER_JOINED",
+                        json!({
+                            "seat": seat,
+                            "sid": sid,
+                            "pid": format!("p-{seat}-{}", random_hex(3)),
+                            "name": local_name,
+                        }),
+                    ),
+                    &sid,
+                );
+                continue;
+            }
+            let _ = app.append(
+                &table_id,
+                GameEvent::new(
+                    "SEAT_ADDED",
+                    json!({
+                        "seat": seat,
+                        "kind": "human",
+                        "name": "",
+                    }),
+                ),
+                "admin",
+            );
         } else {
-            ""
-        };
-        let payload = if is_bot {
+            let bot_idx = seat.saturating_sub(human_target);
+            let ai_name = AI_NAMES[bot_idx % AI_NAMES.len()];
             let lvl = bot_difficulties
                 .get(bot_idx)
                 .copied()
                 .unwrap_or(bot_difficulty);
-            json!({
-                "seat": seat,
-                "kind": "ai",
-                "name": ai_name,
-                "botDifficulty": lvl,
-            })
-        } else {
-            json!({
-                "seat": seat,
-                "kind": "human",
-                "name": ai_name,
-            })
-        };
-        let _ = app.append(
-            &table_id,
-            GameEvent::new("SEAT_ADDED", payload),
-            "admin",
-        );
+            let _ = app.append(
+                &table_id,
+                GameEvent::new(
+                    "SEAT_ADDED",
+                    json!({
+                        "seat": seat,
+                        "kind": "ai",
+                        "name": ai_name,
+                        "botDifficulty": lvl,
+                    }),
+                ),
+                "admin",
+            );
+        }
     }
 
     let cookies = if join_as_host {

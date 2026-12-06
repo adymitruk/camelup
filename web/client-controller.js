@@ -100,7 +100,7 @@
           } catch { /* ignore */ }
         },
         ensure() {
-          if (!this.enabled || typeof Tone === 'undefined') return false;
+          if (!this.enabled || document.hidden || typeof Tone === 'undefined') return false;
           try {
             if (Tone.context.state !== 'running') Tone.start();
             if (!this.synth) {
@@ -138,12 +138,14 @@
         },
         playDice() {
           if (!this.ensure()) return;
-          const now = Tone.now();
-          // Soft wooden pyramid rattle + gentle marimba pop
-          this.noise.triggerAttackRelease('64n', now);
-          this.noise.triggerAttackRelease('64n', now + 0.065);
-          this.wood.triggerAttackRelease('G2', '32n', now + 0.13);
-          this.chime.triggerAttackRelease('D5', '32n', now + 0.18);
+          try {
+            const now = Tone.now();
+            // Soft wooden pyramid rattle + gentle marimba pop
+            this.noise.triggerAttackRelease('64n', now);
+            this.noise.triggerAttackRelease('64n', now + 0.065);
+            this.wood.triggerAttackRelease('G2', '32n', now + 0.13);
+            this.chime.triggerAttackRelease('D5', '32n', now + 0.18);
+          } catch { /* ignore rapid Tone.js scheduling collisions */ }
         },
         playHop() {
           if (!this.ensure()) return;
@@ -154,9 +156,11 @@
         },
         playCard() {
           if (!this.ensure()) return;
-          const now = Tone.now();
-          this.noise.triggerAttackRelease('32n', now);
-          this.synth.triggerAttackRelease('A4', '32n', now + 0.03);
+          try {
+            const now = Tone.now();
+            this.noise.triggerAttackRelease('32n', now);
+            this.synth.triggerAttackRelease('A4', '32n', now + 0.03);
+          } catch { /* ignore */ }
         },
         playTile(isOasis, mode = 'hit') {
           if (!this.ensure()) return;
@@ -252,42 +256,52 @@
         },
         playCoin() {
           if (!this.ensure()) return;
-          const now = Tone.now();
-          this.chime.triggerAttackRelease('B5', '32n', now);
-          this.chime.triggerAttackRelease('E6', '16n', now + 0.075);
+          try {
+            const now = Tone.now();
+            this.chime.triggerAttackRelease('B5', '32n', now);
+            this.chime.triggerAttackRelease('E6', '16n', now + 0.075);
+          } catch { /* ignore */ }
         },
         playConfetti() {
           if (!this.ensure()) return;
-          const now = Tone.now();
-          this.noise.triggerAttackRelease('32n', now);
-          this.chime.triggerAttackRelease('C5', '32n', now + 0.03);
-          this.chime.triggerAttackRelease('E5', '32n', now + 0.09);
-          this.chime.triggerAttackRelease('G5', '32n', now + 0.15);
-          this.chime.triggerAttackRelease('C6', '8n', now + 0.21);
+          try {
+            const now = Tone.now();
+            this.noise.triggerAttackRelease('32n', now);
+            this.chime.triggerAttackRelease('C5', '32n', now + 0.03);
+            this.chime.triggerAttackRelease('E5', '32n', now + 0.09);
+            this.chime.triggerAttackRelease('G5', '32n', now + 0.15);
+            this.chime.triggerAttackRelease('C6', '8n', now + 0.21);
+          } catch { /* ignore */ }
         },
         playCrumble() {
           if (!this.ensure()) return;
-          const now = Tone.now();
-          // Subtle dry cookie crunch + soft descending minor sigh
-          this.noise.triggerAttackRelease('64n', now);
-          this.noise.triggerAttackRelease('64n', now + 0.07);
-          this.noise.triggerAttackRelease('32n', now + 0.14);
-          this.synth.triggerAttackRelease('Eb4', '16n', now + 0.06);
-          this.synth.triggerAttackRelease('C4', '8n', now + 0.19);
+          try {
+            const now = Tone.now();
+            // Subtle dry cookie crunch + soft descending minor sigh
+            this.noise.triggerAttackRelease('64n', now);
+            this.noise.triggerAttackRelease('64n', now + 0.07);
+            this.noise.triggerAttackRelease('32n', now + 0.14);
+            this.synth.triggerAttackRelease('Eb4', '16n', now + 0.06);
+            this.synth.triggerAttackRelease('C4', '8n', now + 0.19);
+          } catch { /* ignore */ }
         },
         playYourTurn() {
           if (!this.ensure()) return;
-          const now = Tone.now();
-          this.chime.triggerAttackRelease('G5', '32n', now);
-          this.chime.triggerAttackRelease('C6', '16n', now + 0.09);
+          try {
+            const now = Tone.now();
+            this.chime.triggerAttackRelease('G5', '32n', now);
+            this.chime.triggerAttackRelease('C6', '16n', now + 0.09);
+          } catch { /* ignore */ }
         },
         playFanfare() {
           if (!this.ensure()) return;
-          const now = Tone.now();
-          this.synth.triggerAttackRelease(['C4', 'E4', 'G4'], '8n', now);
-          this.synth.triggerAttackRelease(['F4', 'A4', 'C5'], '8n', now + 0.18);
-          this.chime.triggerAttackRelease(['G4', 'B4', 'D5'], '8n', now + 0.36);
-          this.chime.triggerAttackRelease(['C5', 'E5', 'G5'], '4n', now + 0.54);
+          try {
+            const now = Tone.now();
+            this.synth.triggerAttackRelease(['C4', 'E4', 'G4'], '8n', now);
+            this.synth.triggerAttackRelease(['F4', 'A4', 'C5'], '8n', now + 0.18);
+            this.chime.triggerAttackRelease(['G4', 'B4', 'D5'], '8n', now + 0.36);
+            this.chime.triggerAttackRelease(['C5', 'E5', 'G5'], '4n', now + 0.54);
+          } catch { /* ignore */ }
         }
       };
       window.addEventListener('pointerdown', () => SoundFX.unlock(), { passive: true });
@@ -1190,6 +1204,7 @@
           State.setupDieSlot = 0;
           State.setupAnimating = false;
           Scene3D.syncRolledDice(State.visualDice || []);
+          if (!isReplay && State.view) renderHud(State.view.state, State.view);
         }
 
         if (ev.type === 'GAME_STARTED') {
@@ -1571,17 +1586,23 @@
             }
             const { ev } = State.animQueue.shift();
             const nextEv = State.animQueue[0] && State.animQueue[0].ev;
-            await animateSingleEvent(ev, {
-              mode: 'live',
-              currentPlayerIdx: State.view ? State.view.state.currentPlayerIdx : 0,
-              hostSid: State.view ? State.view.state.hostSid : null,
-              nextEv,
-              isCancelled: () => myRunGen !== State.animRunGen || !!(State.replay && State.replay.active)
-            });
+            try {
+              await animateSingleEvent(ev, {
+                mode: 'live',
+                currentPlayerIdx: State.view ? State.view.state.currentPlayerIdx : 0,
+                hostSid: State.view ? State.view.state.hostSid : null,
+                nextEv,
+                isCancelled: () => myRunGen !== State.animRunGen || !!(State.replay && State.replay.active)
+              });
+            } catch (err) {
+              console.warn('Animation step skipped after error:', err);
+            }
           }
         } finally {
           if (myRunGen !== State.animRunGen) return;
           State.animating = false;
+          State.setupAnimating = false;
+          State.setupDieSlot = 0;
           // Reconcile exact authoritative server state once all queued animations finish!
           if (State.view && State.view.state.phase !== 'lobby' && !(State.replay && State.replay.active)) {
             snapSceneToState(State.view.state, State.view);
@@ -2055,7 +2076,7 @@
         if (resumeBannerBtn) {
           resumeBannerBtn.classList.toggle('hidden', !(isPaused && canPause));
         }
-        if (State.setupAnimating) {
+        if (State.animating && State.setupAnimating) {
           dot.style.backgroundColor = '#fbbf24';
         } else if (isPaused && st.phase === 'playing') {
           banner.textContent = '⏸️ Game Paused — timer & bots on hold';

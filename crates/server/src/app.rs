@@ -659,7 +659,9 @@ impl AppState {
                 )
             })?;
             self.post_process_locked(table_id);
-            Ok(self.view_for(table_id, Some(sid), admin).unwrap_or(json!({})))
+            Ok(self
+                .view_for_since(table_id, Some(sid), admin, expected_seq)
+                .unwrap_or(json!({})))
         };
         if result.is_ok() {
             self.notifier(table_id).notify_waiters();
@@ -668,7 +670,28 @@ impl AppState {
     }
 
     fn view_for(&self, table_id: &str, sid: Option<&str>, is_admin: bool) -> Option<Value> {
+        self.view_for_since(table_id, sid, is_admin, None)
+    }
+
+    fn view_for_since(
+        &self,
+        table_id: &str,
+        sid: Option<&str>,
+        is_admin: bool,
+        since: Option<u64>,
+    ) -> Option<Value> {
         let d = self.store.load(table_id)?;
+        Some(self.view_for_loaded(table_id, &d, sid, is_admin, since))
+    }
+
+    fn view_for_loaded(
+        &self,
+        table_id: &str,
+        d: &LoadedTable,
+        sid: Option<&str>,
+        is_admin: bool,
+        since: Option<u64>,
+    ) -> Value {
         let st = &d.state;
         let my_seats: Vec<_> = sid
             .map(|s| {
@@ -706,9 +729,11 @@ impl AppState {
             && solo_sid.is_some()
             && (is_admin || is_host(st, sid) || sid == solo_sid);
 
+        let min_seq = since.unwrap_or(0);
         let recent_events: Vec<Value> = d
             .recent_events
             .iter()
+            .filter(|rec| rec.seq > min_seq)
             .map(|rec| {
                 json!({
                     "seq": rec.seq,
@@ -766,7 +791,7 @@ impl AppState {
             .map(|s| s.name.as_str())
             .or_else(|| my_players.first().map(|p| p.name.as_str()));
 
-        Some(json!({
+        json!({
             "tableId": table_id,
             "label": st.label,
             "seq": d.seq,
@@ -793,7 +818,7 @@ impl AppState {
                 "isPlayer": !my_players.is_empty(),
                 "isCurrent": cur.map(|c| sid == Some(c.sid.as_str())).unwrap_or(false),
             }
-        }))
+        })
     }
 
     fn public_table_info(
@@ -2002,7 +2027,7 @@ async fn poll_state(
             let step = match app.store.load(&table_id) {
                 None => PollStep::NotFound,
                 Some(d) if d.seq != since || now_ms() >= deadline => {
-                    let mut view = app.view_for(&table_id, sid, admin).unwrap_or(json!({}));
+                    let mut view = app.view_for_loaded(&table_id, &d, sid, admin, Some(since));
                     if let Some(obj) = view.as_object_mut() {
                         obj.insert("polled".to_string(), Value::Bool(true));
                     }

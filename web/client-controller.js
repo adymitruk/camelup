@@ -323,10 +323,10 @@
         desertType: 'oasis',
         raceBetType: 'winner',
 
-        // Sequential 3D animation queue
+        // Sequential 3D animation queue (strictly monotonic per-table cursor for O(1) idempotency)
         animatedTableId: null,
         lastAnimatedSeq: 0,
-        animatedSeqs: new Set(),
+        lastEphemeralKey: '',
         animQueue: [],
         animating: false,
         animRunGen: 0,
@@ -838,15 +838,7 @@
           const since = State.view && State.view.tableId === polledTableId ? State.view.seq : 0;
           const view = await api(`api/poll?table=${encodeURIComponent(polledTableId)}&since=${since}`);
           if (myGen !== tablePollGen || State.tableId !== polledTableId) return;
-          const curSeq = State.view && State.view.tableId === polledTableId ? State.view.seq : 0;
-          const curPhase = State.view && State.view.tableId === polledTableId ? State.view.phase : null;
-          if (view && view.seq >= curSeq) {
-            if (view.seq > curSeq || view.phase !== curPhase) {
-              render(view);
-            } else if (view.seq === curSeq && view.phase !== 'lobby') {
-              render(view);
-            }
-          }
+          if (view) render(view);
           setConn('Live', true);
         } catch (err) {
           if (myGen !== tablePollGen || State.tableId !== polledTableId) return;
@@ -937,7 +929,7 @@
         if (resetSeq) {
           State.animatedTableId = null;
           State.lastAnimatedSeq = 0;
-          State.animatedSeqs.clear();
+          State.lastEphemeralKey = '';
         }
       }
 
@@ -948,11 +940,18 @@
         }
       }
 
+      function ephemeralKeyOf(view) {
+        const tok = view.tokenActive ? '1' : '0';
+        const pls = (view.players || []).map((p) => `${p.id}:${p.connected !== false ? 1 : 0}`).join(',');
+        const sts = (view.seats || []).map((s) => `${s.seat}:${s.connected ? 1 : 0}`).join(',');
+        return `${tok}|${pls}|${sts}`;
+      }
+
+      // Event-sourced O(1) idempotency: every table's event stream has strictly increasing
+      // sequence numbers, so any event at or below State.lastAnimatedSeq is already processed.
       function enqueueLiveEvent(ev, view) {
-        if (!ev || ev.seq == null) return false;
-        if (ev.seq <= State.lastAnimatedSeq || State.animatedSeqs.has(ev.seq)) return false;
-        State.animatedSeqs.add(ev.seq);
-        State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, ev.seq);
+        if (!ev || ev.seq == null || ev.seq <= State.lastAnimatedSeq) return false;
+        State.lastAnimatedSeq = ev.seq;
         State.animQueue.push({ ev, view });
         return true;
       }
@@ -1002,21 +1001,48 @@
 
       function render(view) {
         if (!view || !view.state) return;
-        // Ignore stale out-of-order responses for the same table (e.g. a slow poll returning
-        // after POST /api/action or POST /api/start already advanced State.view.seq!)
-        if (State.view && view.tableId && State.view.tableId === view.tableId && view.seq < State.view.seq) {
-          return;
-        }
+        const prevView = State.view;
+        const sameTable = !!(prevView && view.tableId && prevView.tableId === view.tableId);
+        // Event-sourced idempotency: ignore any older sequence for the same stream in O(1)
+        if (sameTable && view.seq < prevView.seq) return;
+
         ensureAnimTable(view.tableId);
+        const ephKey = ephemeralKeyOf(view);
+        const sameSeq = sameTable && view.seq === prevView.seq;
+        const samePhase = sameTable && view.phase === prevView.phase;
+        const ephChanged = ephKey !== State.lastEphemeralKey;
+
         State.view = view;
         if (State.replay && State.replay.active) return;
 
         const st = view.state;
         if (st.phase === 'lobby') {
+          const lobbyVisible = !$('token-gate-overlay').classList.contains('hidden')
+            && !$('gate-lobby-view').classList.contains('hidden');
+          if (sameSeq && samePhase && !ephChanged && State.wasInLobby && lobbyVisible) return;
+          State.lastEphemeralKey = ephKey;
           if (!State.addingLocal && State.renamingSeat === null) showLobby(view);
           return;
         }
 
+        // Fast-path when zero new events arrived (e.g. poll keepalive timeout or duplicate delivery):
+        // skip all 3D scene teardown/rebuild & DOM work unless ephemeral presence/token status changed!
+        if (sameSeq && samePhase && State.sceneReady) {
+          if (!ephChanged) return;
+          State.lastEphemeralKey = ephKey;
+          if (!State.animating) {
+            const playersWithPresence = mergePresence(st.players || [], view.players || []);
+            State.visualPlayers = JSON.parse(JSON.stringify(playersWithPresence));
+            if (playersWithPresence.length) {
+              Scene3D.syncPlayers(playersWithPresence, st.currentPlayerIdx, st.phase, State.visualDesertTiles || {}, st.hostSid, st.botDifficulty);
+            }
+          }
+          renderHud(st, view);
+          updateActionButtons();
+          return;
+        }
+
+        State.lastEphemeralKey = ephKey;
         State.addingLocal = false;
         State.renamingSeat = null;
         State.pendingRenameCommit = null;
@@ -1036,7 +1062,7 @@
           const recent = view.recentEvents || [];
           const startIdx = recent.map((e) => e.type).lastIndexOf('GAME_STARTED');
           const afterStart = startIdx !== -1 ? recent.slice(startIdx + 1) : [];
-          const freshAfterStart = afterStart.filter((e) => e.seq > State.lastAnimatedSeq && !State.animatedSeqs.has(e.seq));
+          const freshAfterStart = afterStart.filter((e) => e && e.seq > State.lastAnimatedSeq);
           const hasPlacementSeries = freshAfterStart.some((e) => e.type === 'CAMEL_PLACED');
           const hasOnlySetupSinceStart = hasPlacementSeries && afterStart.every((e) => e.type === 'CAMEL_PLACED' || e.type === 'PLAYER_RENAMED');
           const shouldAnimateOpening = st.phase === 'playing' && hasPlacementSeries && (State.wasInLobby || hasOnlySetupSinceStart);
@@ -1046,7 +1072,6 @@
             const startEv = recent[startIdx];
             // Snap scene to the clean post-GAME_STARTED empty track, then play each CAMEL_PLACED event in order!
             prepareEmptyStartMirror(st, view);
-            State.animatedSeqs.add(startEv.seq);
             State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, startEv.seq);
             freshAfterStart.forEach((ev) => enqueueLiveEvent(ev, view));
             drainAnimQueue();
@@ -1063,18 +1088,17 @@
           return;
         }
 
-        // Enqueue every new event since lastAnimatedSeq so ZERO animations are ever skipped or repeated!
-        const incoming = (view.recentEvents || []).filter(
-          (ev) => ev && ev.seq > State.lastAnimatedSeq && !State.animatedSeqs.has(ev.seq)
-        );
-        if (incoming.length) {
-          let queuedAny = false;
-          incoming.forEach((ev) => {
-            if (enqueueLiveEvent(ev, view)) queuedAny = true;
-          });
-          if (queuedAny) drainAnimQueue();
+        // Enqueue every new event strictly beyond our monotonic cursor (idempotent O(1) skip for processed seqs)
+        let queuedAny = false;
+        const recent = view.recentEvents || [];
+        for (let i = 0; i < recent.length; i++) {
+          if (enqueueLiveEvent(recent[i], view)) queuedAny = true;
+        }
+        if (queuedAny) {
+          drainAnimQueue();
         } else {
-          // No new gameplay events (e.g. presence heartbeat update): sync player orbs/HUD immediately
+          // New seq with no animated event (e.g. GAME_PAUSED / HOST_TRANSFERRED): reconcile without replaying
+          State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, view.seq);
           if (!State.animating) snapSceneToState(st, view);
           renderHud(st, view);
         }
@@ -1834,6 +1858,7 @@
         const finish = (view) => {
           State.renamingSeat = null;
           State.pendingRenameCommit = null;
+          State.lastEphemeralKey = '';
           if (view) render(view);
           else if (State.view) render(State.view);
         };
@@ -1898,6 +1923,7 @@
         const finish = (view) => {
           State.renamingSeat = null;
           State.pendingRenameCommit = null;
+          State.lastEphemeralKey = '';
           if (onDone) onDone(view);
           else if (view) render(view);
           else if (State.view) render(State.view);
@@ -2680,6 +2706,7 @@
           if (State.view.state && State.view.state.phase !== 'lobby') {
             State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, State.view.seq || 0);
           }
+          State.lastEphemeralKey = '';
           State.sceneReady = false;
           render(State.view);
         } else {

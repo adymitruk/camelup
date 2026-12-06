@@ -324,9 +324,14 @@
         raceBetType: 'winner',
 
         // Sequential 3D animation queue
+        animatedTableId: null,
         lastAnimatedSeq: 0,
+        animatedSeqs: new Set(),
         animQueue: [],
         animating: false,
+        animRunGen: 0,
+        setupAnimating: false,
+        setupDieSlot: 0,
         visualStacks: null,
         visualFinishRunoff: [[], [], []],
         visualCrazyRunoff: [[], [], []],
@@ -514,12 +519,12 @@
       async function openTokenEntry(token) {
         stopPickerPoll();
         stopTablePoll();
-        // Always clear any previous table's cached view/polling state when opening a token link!
+        // Always clear any previous table's cached view/polling/animation state when opening a token link!
+        resetLiveAnimState({ clearScene: true, resetSeq: true });
         State.view = null;
         State.tableId = null;
         State.sceneReady = false;
-        State.animQueue = [];
-        State.animating = false;
+        State.wasInLobby = false;
         State.renamingSeat = null;
         State.pendingRenameCommit = null;
         State.addingLocal = false;
@@ -833,10 +838,14 @@
           const since = State.view && State.view.tableId === polledTableId ? State.view.seq : 0;
           const view = await api(`api/poll?table=${encodeURIComponent(polledTableId)}&since=${since}`);
           if (myGen !== tablePollGen || State.tableId !== polledTableId) return;
-          if (view && (view.seq > since || view.phase !== (State.view && State.view.phase))) {
-            render(view);
-          } else if (view && view.seq === since && view.phase !== 'lobby') {
-            render(view);
+          const curSeq = State.view && State.view.tableId === polledTableId ? State.view.seq : 0;
+          const curPhase = State.view && State.view.tableId === polledTableId ? State.view.phase : null;
+          if (view && view.seq >= curSeq) {
+            if (view.seq > curSeq || view.phase !== curPhase) {
+              render(view);
+            } else if (view.seq === curSeq && view.phase !== 'lobby') {
+              render(view);
+            }
           }
           setConn('Live', true);
         } catch (err) {
@@ -885,7 +894,7 @@
       function handleBoardClick(hit) {
         if (!State.view || (State.replay && State.replay.active)) return;
         const st = State.view.state;
-        if (!isMyTurn(st) || State.busy) return;
+        if (!isMyTurn(st) || State.busy || State.animating) return;
 
         if (hit.kind === 'space' && State.inlineMode === 'desert') {
           act({ type: 'DESERT_TILE', spaceIdx: hit.spaceIdx, tileType: State.desertType });
@@ -918,7 +927,87 @@
       /* ===================================================================
          MAIN RENDER + SEQUENTIAL 3D ANIMATION QUEUE
          =================================================================== */
+      function resetLiveAnimState({ clearScene = true, resetSeq = false } = {}) {
+        State.animRunGen += 1;
+        State.animQueue = [];
+        State.animating = false;
+        State.setupAnimating = false;
+        State.setupDieSlot = 0;
+        if (clearScene && Scene3D.ready) Scene3D.clearFlights();
+        if (resetSeq) {
+          State.animatedTableId = null;
+          State.lastAnimatedSeq = 0;
+          State.animatedSeqs.clear();
+        }
+      }
+
+      function ensureAnimTable(tableId) {
+        if (tableId && State.animatedTableId !== tableId) {
+          resetLiveAnimState({ clearScene: State.animating || State.animQueue.length > 0, resetSeq: true });
+          State.animatedTableId = tableId;
+        }
+      }
+
+      function enqueueLiveEvent(ev, view) {
+        if (!ev || ev.seq == null) return false;
+        if (ev.seq <= State.lastAnimatedSeq || State.animatedSeqs.has(ev.seq)) return false;
+        State.animatedSeqs.add(ev.seq);
+        State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, ev.seq);
+        State.animQueue.push({ ev, view });
+        return true;
+      }
+
+      function prepareEmptyStartMirror(st, view, playersOverride = null) {
+        const emptyStacks = Array.from({ length: 16 }, () => []);
+        const rawPlayers = Array.isArray(playersOverride)
+          ? playersOverride.map((pl, idx) => ({
+              id: pl.pid || pl.id || `p-${idx}`,
+              sid: pl.sid || '',
+              name: pl.name || `Player ${idx + 1}`,
+              seat: pl.seat != null ? pl.seat : idx,
+              index: idx,
+              isAI: !!pl.isAI,
+              botDifficulty: pl.botDifficulty || st.botDifficulty,
+              coins: 3,
+              legBets: [],
+              pyramidTickets: 0,
+              raceCardsLeft: 5
+            }))
+          : (st.players || []);
+        const playersWithPresence = mergePresence(rawPlayers, view ? view.players : []);
+        State.visualStacks = emptyStacks.map((a) => [...a]);
+        State.visualFinishRunoff = [[], [], []];
+        State.visualCrazyRunoff = [[], [], []];
+        State.prevLeaderboardRanks = {};
+        State.rankDeltas = {};
+        State.visualPlayers = JSON.parse(JSON.stringify(playersWithPresence));
+        State.visualDesertTiles = {};
+        State.visualLegTiles = { blue: [5,3,2,2], green: [5,3,2,2], yellow: [5,3,2,2], purple: [5,3,2,2], red: [5,3,2,2] };
+        State.visualTickets = 5;
+        State.visualDice = [];
+        State.visualWinnerBets = 0;
+        State.visualLoserBets = 0;
+        State.setupDieSlot = 0;
+        State.setupAnimating = true;
+
+        Scene3D.clearFlights();
+        Scene3D.syncCamels(State.visualStacks, true);
+        Scene3D.syncTickets(5);
+        Scene3D.syncRolledDice([]);
+        Scene3D.syncDesertTiles({}, playersWithPresence);
+        Scene3D.syncLegBetStacks(State.visualLegTiles);
+        Scene3D.syncFinishPiles(0, 0);
+        Scene3D.syncPlayers(playersWithPresence, st.currentPlayerIdx, 'playing', {}, st.hostSid, st.botDifficulty);
+      }
+
       function render(view) {
+        if (!view || !view.state) return;
+        // Ignore stale out-of-order responses for the same table (e.g. a slow poll returning
+        // after POST /api/action or POST /api/start already advanced State.view.seq!)
+        if (State.view && view.tableId && State.view.tableId === view.tableId && view.seq < State.view.seq) {
+          return;
+        }
+        ensureAnimTable(view.tableId);
         State.view = view;
         if (State.replay && State.replay.active) return;
 
@@ -943,11 +1032,12 @@
           State.sceneReady = true;
           State.finishedShown = st.phase === 'finished';
 
-          // Check if the race just started with a series of CAMEL_PLACED setup events — animate them!
+          // Check if the race just started with a series of CAMEL_PLACED setup events — animate them ONCE!
           const recent = view.recentEvents || [];
           const startIdx = recent.map((e) => e.type).lastIndexOf('GAME_STARTED');
           const afterStart = startIdx !== -1 ? recent.slice(startIdx + 1) : [];
-          const hasPlacementSeries = afterStart.some((e) => e.type === 'CAMEL_PLACED');
+          const freshAfterStart = afterStart.filter((e) => e.seq > State.lastAnimatedSeq && !State.animatedSeqs.has(e.seq));
+          const hasPlacementSeries = freshAfterStart.some((e) => e.type === 'CAMEL_PLACED');
           const hasOnlySetupSinceStart = hasPlacementSeries && afterStart.every((e) => e.type === 'CAMEL_PLACED' || e.type === 'PLAYER_RENAMED');
           const shouldAnimateOpening = st.phase === 'playing' && hasPlacementSeries && (State.wasInLobby || hasOnlySetupSinceStart);
           State.wasInLobby = false;
@@ -955,37 +1045,10 @@
           if (shouldAnimateOpening) {
             const startEv = recent[startIdx];
             // Snap scene to the clean post-GAME_STARTED empty track, then play each CAMEL_PLACED event in order!
-            const emptyStacks = Array.from({ length: 16 }, () => []);
-            const playersWithPresence = mergePresence(st.players, view ? view.players : []);
-            State.visualStacks = emptyStacks.map((a) => [...a]);
-            State.visualFinishRunoff = [[], [], []];
-            State.visualCrazyRunoff = [[], [], []];
-            State.prevLeaderboardRanks = {};
-            State.rankDeltas = {};
-            State.visualPlayers = JSON.parse(JSON.stringify(playersWithPresence));
-            State.visualDesertTiles = {};
-            State.visualLegTiles = { blue: [5,3,2,2], green: [5,3,2,2], yellow: [5,3,2,2], purple: [5,3,2,2], red: [5,3,2,2] };
-            State.visualTickets = 5;
-            State.visualDice = [];
-            State.visualWinnerBets = 0;
-            State.visualLoserBets = 0;
-            State.setupDieSlot = 0;
-            State.setupAnimating = true;
-
-            Scene3D.clearFlights();
-            Scene3D.syncCamels(State.visualStacks, true);
-            Scene3D.syncTickets(5);
-            Scene3D.syncRolledDice([]);
-            Scene3D.syncDesertTiles({}, playersWithPresence);
-            Scene3D.syncLegBetStacks(State.visualLegTiles);
-            Scene3D.syncFinishPiles(0, 0);
-            Scene3D.syncPlayers(playersWithPresence, st.currentPlayerIdx, 'playing', {}, st.hostSid, st.botDifficulty);
-
-            State.lastAnimatedSeq = startEv.seq;
-            afterStart.forEach((ev) => {
-              State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, ev.seq);
-              State.animQueue.push({ ev, view });
-            });
+            prepareEmptyStartMirror(st, view);
+            State.animatedSeqs.add(startEv.seq);
+            State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, startEv.seq);
+            freshAfterStart.forEach((ev) => enqueueLiveEvent(ev, view));
             drainAnimQueue();
             renderHud(st, view);
             updateActionButtons();
@@ -993,21 +1056,23 @@
           }
 
           // Rejoining an ongoing or finished race: snap board cleanly without replaying old history
-          State.lastAnimatedSeq = view.seq;
+          State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, view.seq);
           snapSceneToState(st, view);
           renderHud(st, view);
           updateActionButtons();
           return;
         }
 
-        // Enqueue every new event since lastAnimatedSeq so ZERO animations are ever skipped!
-        const incoming = (view.recentEvents || []).filter((ev) => ev.seq > State.lastAnimatedSeq);
+        // Enqueue every new event since lastAnimatedSeq so ZERO animations are ever skipped or repeated!
+        const incoming = (view.recentEvents || []).filter(
+          (ev) => ev && ev.seq > State.lastAnimatedSeq && !State.animatedSeqs.has(ev.seq)
+        );
         if (incoming.length) {
+          let queuedAny = false;
           incoming.forEach((ev) => {
-            State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, ev.seq);
-            State.animQueue.push({ ev, view });
+            if (enqueueLiveEvent(ev, view)) queuedAny = true;
           });
-          drainAnimQueue();
+          if (queuedAny) drainAnimQueue();
         } else {
           // No new gameplay events (e.g. presence heartbeat update): sync player orbs/HUD immediately
           if (!State.animating) snapSceneToState(st, view);
@@ -1103,7 +1168,12 @@
           Scene3D.syncRolledDice(State.visualDice || []);
         }
 
-        if (ev.type === 'CAMEL_PLACED') {
+        if (ev.type === 'GAME_STARTED') {
+          if (!isReplay && State.view) {
+            prepareEmptyStartMirror(State.view.state, State.view, p.players);
+            syncBoardStats('playing');
+          }
+        } else if (ev.type === 'CAMEL_PLACED') {
           State.setupAnimating = true;
           const def = camelOf(p.camelId);
           setBanner(`${p.isCrazy ? '🤪' : '🎲'} Setup: ${def.name} rolled ${p.steps} → Space ${(p.spaceIdx || 0) + 1}`);
@@ -1467,10 +1537,14 @@
        * flying desert tiles, and coin payouts! */
       async function drainAnimQueue() {
         if (State.animating) return;
+        const myRunGen = State.animRunGen;
         State.animating = true;
         try {
           while (State.animQueue.length) {
-            if (State.replay && State.replay.active) { State.animQueue = []; break; }
+            if (myRunGen !== State.animRunGen || (State.replay && State.replay.active)) {
+              if (myRunGen === State.animRunGen) State.animQueue = [];
+              break;
+            }
             const { ev } = State.animQueue.shift();
             const nextEv = State.animQueue[0] && State.animQueue[0].ev;
             await animateSingleEvent(ev, {
@@ -1478,10 +1552,11 @@
               currentPlayerIdx: State.view ? State.view.state.currentPlayerIdx : 0,
               hostSid: State.view ? State.view.state.hostSid : null,
               nextEv,
-              isCancelled: () => !!(State.replay && State.replay.active)
+              isCancelled: () => myRunGen !== State.animRunGen || !!(State.replay && State.replay.active)
             });
           }
         } finally {
+          if (myRunGen !== State.animRunGen) return;
           State.animating = false;
           // Reconcile exact authoritative server state once all queued animations finish!
           if (State.view && State.view.state.phase !== 'lobby' && !(State.replay && State.replay.active)) {
@@ -1506,8 +1581,10 @@
         State.finishedShown = false;
         State.sceneReady = false;
         State.wasInLobby = true;
-        State.animQueue = [];
-        State.animating = false;
+        if (State.animating || State.animQueue.length) {
+          resetLiveAnimState({ clearScene: true, resetSeq: false });
+        }
+        State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, view.seq || 0);
         closeInlineTray();
         hideOutcomeBanner();
 
@@ -2065,9 +2142,7 @@
               e.stopPropagation();
               openInlineRename(row, seat, p.name, (view) => {
                 if (view) {
-                  State.view = view;
-                  snapSceneToState(view.state, view);
-                  renderHud(view.state, view);
+                  render(view);
                 } else if (State.view) {
                   renderHud(State.view.state, State.view);
                 }
@@ -2578,6 +2653,7 @@
         closeQrModal();
         hideOutcomeBanner();
         stopPickerPoll();
+        resetLiveAnimState({ clearScene: true, resetSeq: false });
         // Guarantee the 3D scene is initialized, sized, and unobstructed before loading replay!
         if (!Scene3D.ready) Scene3D.init();
         $('token-gate-overlay').classList.add('hidden');
@@ -2601,6 +2677,9 @@
         $('replay-hud').classList.remove('flex');
         State.replay = null;
         if (State.view) {
+          if (State.view.state && State.view.state.phase !== 'lobby') {
+            State.lastAnimatedSeq = Math.max(State.lastAnimatedSeq, State.view.seq || 0);
+          }
           State.sceneReady = false;
           render(State.view);
         } else {
@@ -2878,9 +2957,9 @@
             closeAdmin();
             stopPickerPoll();
             stopTablePoll();
+            resetLiveAnimState({ clearScene: true, resetSeq: true });
             State.sceneReady = false;
-            State.animQueue = [];
-            State.animating = false;
+            State.wasInLobby = false;
             State.tableId = res.tableId;
             setUrlToken(res.shareToken);
             startHeartbeat();
@@ -3061,11 +3140,17 @@
           } catch (err) { showToast(err.message, 'error'); await refresh(); }
         });
         $('start-game-btn').addEventListener('click', async () => {
+          const btn = $('start-game-btn');
+          if (btn && btn.disabled) return;
+          if (btn) btn.disabled = true;
           try {
             // If a player left an inline rename box open, save it BEFORE starting the round!
             if (State.pendingRenameCommit) await State.pendingRenameCommit();
             render(await api('api/start', { method: 'POST', body: { tableId: State.tableId } }));
-          } catch (err) { showToast(err.message, 'error'); }
+          } catch (err) {
+            if (btn) btn.disabled = false;
+            showToast(err.message, 'error');
+          }
         });
         $('copy-invite-btn').addEventListener('click', () => copyText($('lobby-invite-link').value, 'Invitation link'));
         $('qr-invite-btn').addEventListener('click', () => {

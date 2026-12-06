@@ -3572,7 +3572,9 @@
 
         bindControls() {
           const dom = this.renderer.domElement;
+          this._lastTouchTime = 0;
           dom.addEventListener('mousedown', (e) => {
+            if (Date.now() - this._lastTouchTime < 600) return;
             this.orbit.dragging = true;
             this.orbit.moved = false;
             this.orbit.autoRotate = false;
@@ -3582,6 +3584,10 @@
             this.orbit.lastY = e.clientY;
           });
           window.addEventListener('mouseup', (e) => {
+            if (Date.now() - this._lastTouchTime < 600) {
+              this.orbit.dragging = false;
+              return;
+            }
             const wasClick = this.orbit.dragging && !this.orbit.moved;
             this.orbit.dragging = false;
             if (wasClick && e.target === dom && this.onBoardClick) {
@@ -3655,6 +3661,7 @@
             }
           }, { passive: true });
           dom.addEventListener('touchend', (e) => {
+            this._lastTouchTime = Date.now();
             if (this.orbit.dragging && !this.orbit.moved && e.changedTouches.length && this.onBoardClick) {
               const t = e.changedTouches[0];
               const hit = this.pickAt(t.clientX, t.clientY);

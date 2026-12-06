@@ -60,6 +60,7 @@ pub struct AppState {
     pub presence: Mutex<HashMap<String, HashMap<String, u64>>>,
     pub table_notify: Mutex<HashMap<String, Arc<Notify>>>,
     pub table_tx: Mutex<HashMap<String, broadcast::Sender<StoredEvent>>>,
+    pub table_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub login_limiter: LoginRateLimiter,
 }
 
@@ -79,8 +80,16 @@ impl AppState {
             presence: Mutex::new(HashMap::new()),
             table_notify: Mutex::new(HashMap::new()),
             table_tx: Mutex::new(HashMap::new()),
+            table_locks: Mutex::new(HashMap::new()),
             login_limiter: LoginRateLimiter::default(),
         }
+    }
+
+    fn table_lock(&self, table_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.table_locks.lock().unwrap();
+        map.entry(table_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     fn notifier(&self, table_id: &str) -> Arc<Notify> {
@@ -105,6 +114,15 @@ impl AppState {
         if let Some(ev) = rec {
             let _ = self.broadcaster(table_id).send(ev.clone());
         }
+    }
+
+    /// Appends an event to disk + SSE stream without waking long-poll waiters yet.
+    /// Callers using this inside an atomic multi-event batch must notify waiters once after
+    /// releasing the per-table lock.
+    fn append_quiet(&self, table_id: &str, event: GameEvent, actor: &str) -> anyhow::Result<StoredEvent> {
+        let rec = self.store.append(table_id, event, actor)?;
+        let _ = self.broadcaster(table_id).send(rec.clone());
+        Ok(rec)
     }
 
     fn append(&self, table_id: &str, event: GameEvent, actor: &str) -> anyhow::Result<StoredEvent> {
@@ -235,100 +253,112 @@ impl AppState {
     // -----------------------------------------------------------------------
 
     fn start_round(&self, table_id: &str) -> Result<(), String> {
-        let Some(d) = self.store.load(table_id) else {
-            return Err("Table not found.".to_string());
-        };
-        let mut roster = d.state.seats.clone();
-        roster.sort_by_key(|s| s.seat);
-        if roster.len() < SEAT_COUNT_MIN {
-            return Err(format!(
-                "Add at least {SEAT_COUNT_MIN} seats (players and robots)."
-            ));
-        }
-
-        let mut used_names: HashSet<String> = roster
-            .iter()
-            .filter(|r| r.kind == SeatKind::Ai && !r.name.is_empty())
-            .map(|r| r.name.clone())
-            .collect();
-
-        let mut players = Vec::with_capacity(roster.len());
-        for row in &roster {
-            if row.kind == SeatKind::Human {
-                if let Some(sid) = &row.sid {
-                    players.push(json!({
-                        "pid": row.pid.clone().unwrap_or_else(|| format!("p-{}", row.seat)),
-                        "sid": sid,
-                        "name": row.name,
-                        "seat": row.seat,
-                        "isAI": false
-                    }));
-                    continue;
-                }
-            }
-            let name = if row.kind == SeatKind::Ai && !row.name.is_empty() {
-                row.name.clone()
-            } else {
-                let fresh = AI_NAMES
-                    .iter()
-                    .find(|&&n| !used_names.contains(n))
-                    .map(|&n| n.to_string())
-                    .unwrap_or_else(|| format!("Bot {}", row.seat + 1));
-                used_names.insert(fresh.clone());
-                fresh
+        let lock = self.table_lock(table_id);
+        let res = {
+            let _guard = lock.lock().unwrap();
+            let Some(d) = self.store.load(table_id) else {
+                return Err("Table not found.".to_string());
             };
-            let bot_diff = row.bot_difficulty.unwrap_or(d.state.bot_difficulty);
-            players.push(json!({
-                "pid": format!("ai-{table_id}-{}", row.seat),
-                "sid": format!("bot-{table_id}-{}", row.seat),
-                "name": name,
-                "seat": row.seat,
-                "isAI": true,
-                "botDifficulty": bot_diff
-            }));
-        }
+            if d.state.phase != Phase::Lobby {
+                return Err("The race is already running.".to_string());
+            }
+            let mut roster = d.state.seats.clone();
+            roster.sort_by_key(|s| s.seat);
+            if roster.len() < SEAT_COUNT_MIN {
+                return Err(format!(
+                    "Add at least {SEAT_COUNT_MIN} seats (players and robots)."
+                ));
+            }
 
-        let empty_stacks: Vec<Vec<String>> = vec![Vec::new(); 16];
-        self.append(
-            table_id,
-            GameEvent::new(
-                "GAME_STARTED",
-                json!({
-                    "players": players,
-                    "initialStacks": empty_stacks,
-                    "firstPlayerIdx": 0
-                }),
-            ),
-            "system",
-        )
-        .map_err(|e| e.to_string())?;
+            let mut used_names: HashSet<String> = roster
+                .iter()
+                .filter(|r| r.kind == SeatKind::Ai && !r.name.is_empty())
+                .map(|r| r.name.clone())
+                .collect();
 
-        let mut rng = ThreadRngAdapter;
-        for placement in roll_initial_placements(&mut rng) {
-            self.append(
+            let mut players = Vec::with_capacity(roster.len());
+            for row in &roster {
+                if row.kind == SeatKind::Human {
+                    if let Some(sid) = &row.sid {
+                        players.push(json!({
+                            "pid": row.pid.clone().unwrap_or_else(|| format!("p-{}", row.seat)),
+                            "sid": sid,
+                            "name": row.name,
+                            "seat": row.seat,
+                            "isAI": false
+                        }));
+                        continue;
+                    }
+                }
+                let name = if row.kind == SeatKind::Ai && !row.name.is_empty() {
+                    row.name.clone()
+                } else {
+                    let fresh = AI_NAMES
+                        .iter()
+                        .find(|&&n| !used_names.contains(n))
+                        .map(|&n| n.to_string())
+                        .unwrap_or_else(|| format!("Bot {}", row.seat + 1));
+                    used_names.insert(fresh.clone());
+                    fresh
+                };
+                let bot_diff = row.bot_difficulty.unwrap_or(d.state.bot_difficulty);
+                players.push(json!({
+                    "pid": format!("ai-{table_id}-{}", row.seat),
+                    "sid": format!("bot-{table_id}-{}", row.seat),
+                    "name": name,
+                    "seat": row.seat,
+                    "isAI": true,
+                    "botDifficulty": bot_diff
+                }));
+            }
+
+            let empty_stacks: Vec<Vec<String>> = vec![Vec::new(); 16];
+            self.append_quiet(
                 table_id,
                 GameEvent::new(
-                    "CAMEL_PLACED",
-                    serde_json::to_value(placement).unwrap_or_default(),
+                    "GAME_STARTED",
+                    json!({
+                        "players": players,
+                        "initialStacks": empty_stacks,
+                        "firstPlayerIdx": 0
+                    }),
                 ),
                 "system",
             )
             .map_err(|e| e.to_string())?;
+
+            let mut rng = ThreadRngAdapter;
+            for placement in roll_initial_placements(&mut rng) {
+                self.append_quiet(
+                    table_id,
+                    GameEvent::new(
+                        "CAMEL_PLACED",
+                        serde_json::to_value(placement).unwrap_or_default(),
+                    ),
+                    "system",
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            self.post_process_locked(table_id);
+            Ok(())
+        };
+        if res.is_ok() {
+            self.notifier(table_id).notify_waiters();
         }
-        Ok(())
+        res
     }
 
-    fn post_process(&self, table_id: &str) {
+    fn post_process_locked(&self, table_id: &str) -> bool {
         let Some(st) = self.store.state(table_id) else {
-            return;
+            return false;
         };
         if st.phase != Phase::Playing {
-            return;
+            return false;
         }
 
         if st.race_finished {
             let leg_part = leg_scoring(&st, st.leg, "finish");
-            let _ = self.append(
+            let _ = self.append_quiet(
                 table_id,
                 GameEvent::new(
                     "LEG_SCORED",
@@ -345,7 +375,7 @@ impl AppState {
             );
 
             let Some(st2) = self.store.state(table_id) else {
-                return;
+                return true;
             };
             let standings = st2.standings();
             let winner = st2
@@ -359,7 +389,7 @@ impl AppState {
             let overall = overall_scoring(&st2, winner, loser);
             let mut combined_lines = leg_part.lines;
             combined_lines.extend(overall.lines);
-            let _ = self.append(
+            let _ = self.append_quiet(
                 table_id,
                 GameEvent::new(
                     "RACE_SCORED",
@@ -375,12 +405,12 @@ impl AppState {
                 ),
                 "system",
             );
-            return;
+            return true;
         }
 
         if st.pyramid_tickets_left == 0 && !st.race_finished {
             let leg_part = leg_scoring(&st, st.leg, "tickets");
-            let _ = self.append(
+            let _ = self.append_quiet(
                 table_id,
                 GameEvent::new(
                     "LEG_SCORED",
@@ -401,7 +431,7 @@ impl AppState {
             } else {
                 (st.leg as usize) % st.players.len()
             };
-            let _ = self.append(
+            let _ = self.append_quiet(
                 table_id,
                 GameEvent::new(
                     "LEG_STARTED",
@@ -412,10 +442,12 @@ impl AppState {
                 ),
                 "system",
             );
+            return true;
         }
+        false
     }
 
-    fn advance_presence(&self, table_id: &str) -> bool {
+    fn advance_presence_locked(&self, table_id: &str) -> bool {
         let Some(d) = self.store.load(table_id) else {
             return false;
         };
@@ -436,7 +468,7 @@ impl AppState {
         let Some(next) = next else {
             return false;
         };
-        let _ = self.append(
+        let _ = self.append_quiet(
             table_id,
             GameEvent::new(
                 "HOST_TRANSFERRED",
@@ -451,7 +483,7 @@ impl AppState {
         true
     }
 
-    fn advance_clock(&self, table_id: &str) -> bool {
+    fn advance_clock_locked(&self, table_id: &str) -> bool {
         let Some(d) = self.store.load(table_id) else {
             return false;
         };
@@ -473,48 +505,48 @@ impl AppState {
             if elapsed < AWAY_BOT_DELAY_MS {
                 return false;
             }
-            let _ = self.append(
+            let _ = self.append_quiet(
                 table_id,
                 GameEvent::new("AUTO_MOVED", json!({ "playerId": cur.id })),
                 "clock",
             );
             let Some(fresh) = self.store.load(table_id) else {
-                return false;
+                return true;
             };
             let mut act = ai_action(&fresh.state, &mut rng);
             if validate_action(&fresh.state, &act, &cur.id).is_err() {
                 act = random_action(&fresh.state, &mut rng).unwrap_or(Action::Shake);
             }
             if let Some(ev) = action_to_event(&fresh.state, &act, &cur.id, &mut rng) {
-                let _ = self.append(table_id, ev, "clock");
-                self.post_process(table_id);
+                let _ = self.append_quiet(table_id, ev, "clock");
+                self.post_process_locked(table_id);
                 return true;
             }
-            return false;
+            return true;
         }
 
         let timeout = d.state.turn_timeout_sec as u64;
         if timeout == 0 || elapsed < timeout * 1000 {
             return false;
         }
-        let _ = self.append(
+        let _ = self.append_quiet(
             table_id,
             GameEvent::new("TURN_TIMED_OUT", json!({ "playerId": cur.id })),
             "clock",
         );
         let Some(fresh) = self.store.load(table_id) else {
-            return false;
+            return true;
         };
         let act = random_action(&fresh.state, &mut rng).unwrap_or(Action::Shake);
         if let Some(ev) = action_to_event(&fresh.state, &act, &cur.id, &mut rng) {
-            let _ = self.append(table_id, ev, "clock");
-            self.post_process(table_id);
+            let _ = self.append_quiet(table_id, ev, "clock");
+            self.post_process_locked(table_id);
             return true;
         }
-        false
+        true
     }
 
-    fn advance_bots(&self, table_id: &str) -> bool {
+    fn advance_bots_locked(&self, table_id: &str) -> bool {
         let Some(d) = self.store.load(table_id) else {
             return false;
         };
@@ -546,28 +578,93 @@ impl AppState {
             act = Action::Shake;
         }
         if let Some(ev) = action_to_event(&d.state, &act, &cur.id, &mut rng) {
-            let _ = self.append(table_id, ev, &cur.id);
-            self.post_process(table_id);
+            let _ = self.append_quiet(table_id, ev, &cur.id);
+            self.post_process_locked(table_id);
             return true;
         }
         false
     }
 
-    fn do_action(&self, table_id: &str, pid: &str, action: &Action) -> Result<u64, (StatusCode, String)> {
-        let Some(d) = self.store.load(table_id) else {
-            return Err((StatusCode::NOT_FOUND, "Unknown table.".to_string()));
-        };
-        if let Err(err) = validate_action(&d.state, action, pid) {
-            return Err((StatusCode::CONFLICT, err));
+    fn advance_all_locked(&self, table_id: &str) -> bool {
+        let mut changed = false;
+        if self.advance_presence_locked(table_id) {
+            changed = true;
         }
-        let mut rng = ThreadRngAdapter;
-        let Some(ev) = action_to_event(&d.state, action, pid, &mut rng) else {
-            return Err((StatusCode::BAD_REQUEST, "Unsupported action.".to_string()));
+        if self.advance_clock_locked(table_id) {
+            changed = true;
+        }
+        if self.advance_bots_locked(table_id) {
+            changed = true;
+        }
+        changed
+    }
+
+    fn do_player_action_atomic(
+        &self,
+        table_id: &str,
+        sid: &str,
+        admin: bool,
+        expected_seq: Option<u64>,
+        action: &Action,
+    ) -> Result<Value, (StatusCode, Value)> {
+        let lock = self.table_lock(table_id);
+        let result = {
+            let _guard = lock.lock().unwrap();
+            let Some(d) = self.store.load(table_id) else {
+                return Err((StatusCode::NOT_FOUND, json!({ "error": "Table not found." })));
+            };
+            if let Some(exp) = expected_seq {
+                if exp != d.seq {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        json!({ "error": "The table moved on — refreshing.", "seq": d.seq }),
+                    ));
+                }
+            }
+            let Some(cur) = current_player(&d.state) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({ "error": "There is no turn to take.", "seq": d.seq }),
+                ));
+            };
+            if cur.is_ai {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({ "error": "The computer is playing. Wait for your seat.", "seq": d.seq }),
+                ));
+            }
+            if cur.sid != sid {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({ "error": "It is not your turn.", "seq": d.seq }),
+                ));
+            }
+            if let Err(err) = validate_action(&d.state, action, &cur.id) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({ "error": err, "seq": d.seq }),
+                ));
+            }
+            let mut rng = ThreadRngAdapter;
+            let Some(ev) = action_to_event(&d.state, action, &cur.id, &mut rng) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "Unsupported action.", "seq": d.seq }),
+                ));
+            };
+            self.append_quiet(table_id, ev, &cur.id).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": e.to_string() }),
+                )
+            })?;
+            self.post_process_locked(table_id);
+            Ok(self.view_for(table_id, Some(sid), admin).unwrap_or(json!({})))
         };
-        self.append(table_id, ev, pid)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        self.post_process(table_id);
-        Ok(self.store.load(table_id).map(|t| t.seq).unwrap_or(0))
+        if result.is_ok() {
+            self.notifier(table_id).notify_waiters();
+        }
+        result
     }
 
     fn view_for(&self, table_id: &str, sid: Option<&str>, is_admin: bool) -> Option<Value> {
@@ -1835,9 +1932,6 @@ async fn get_state(
         }
         app.touch(&table_id, &s.sid);
     }
-    app.advance_presence(&table_id);
-    app.advance_clock(&table_id);
-    app.advance_bots(&table_id);
     let sid = sess.as_ref().map(|s| s.sid.as_str());
     if !admin && sid.is_none() {
         return json_resp(
@@ -1845,7 +1939,17 @@ async fn get_state(
             json!({ "error": "Not seated at this table." }),
         );
     }
-    match app.view_for(&table_id, sid, admin) {
+    let lock = app.table_lock(&table_id);
+    let (changed, view_opt) = {
+        let _guard = lock.lock().unwrap();
+        let changed = app.advance_all_locked(&table_id);
+        let v = app.view_for(&table_id, sid, admin);
+        (changed, v)
+    };
+    if changed {
+        app.notifier(&table_id).notify_waiters();
+    }
+    match view_opt {
         Some(v) => json_resp(StatusCode::OK, v),
         None => json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." })),
     }
@@ -1880,24 +1984,43 @@ async fn poll_state(
         .unwrap_or(0);
     let deadline = now_ms() + POLL_HOLD_MS;
     let notify = app.notifier(&table_id);
+    let lock = app.table_lock(&table_id);
 
     loop {
         let notified = notify.notified();
         if let Some(s) = sid {
             app.touch(&table_id, s);
         }
-        app.advance_presence(&table_id);
-        app.advance_clock(&table_id);
-        app.advance_bots(&table_id);
-        let Some(d) = app.store.load(&table_id) else {
-            return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
+        enum PollStep {
+            NotFound,
+            Ready(Value),
+            Wait,
+        }
+        let (changed, step) = {
+            let _guard = lock.lock().unwrap();
+            let changed = app.advance_all_locked(&table_id);
+            let step = match app.store.load(&table_id) {
+                None => PollStep::NotFound,
+                Some(d) if d.seq != since || now_ms() >= deadline => {
+                    let mut view = app.view_for(&table_id, sid, admin).unwrap_or(json!({}));
+                    if let Some(obj) = view.as_object_mut() {
+                        obj.insert("polled".to_string(), Value::Bool(true));
+                    }
+                    PollStep::Ready(view)
+                }
+                Some(_) => PollStep::Wait,
+            };
+            (changed, step)
         };
-        if d.seq != since || now_ms() >= deadline {
-            let mut view = app.view_for(&table_id, sid, admin).unwrap_or(json!({}));
-            if let Some(obj) = view.as_object_mut() {
-                obj.insert("polled".to_string(), Value::Bool(true));
+        if changed {
+            notify.notify_waiters();
+        }
+        match step {
+            PollStep::NotFound => {
+                return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
             }
-            return json_resp(StatusCode::OK, view);
+            PollStep::Ready(view) => return json_resp(StatusCode::OK, view),
+            PollStep::Wait => {}
         }
         let _ = tokio::time::timeout(Duration::from_millis(POLL_TICK_MS), notified).await;
     }
@@ -2028,7 +2151,6 @@ async fn start_game(
     if let Err(err) = app.start_round(&table_id) {
         return json_resp(StatusCode::CONFLICT, json!({ "error": err }));
     }
-    app.post_process(&table_id);
     json_resp(
         StatusCode::OK,
         app.view_for(&table_id, sid, admin).unwrap_or(json!({})),
@@ -2063,43 +2185,14 @@ async fn submit_action(
             json!({ "error": "Your access to this table was revoked." }),
         );
     }
-    let Some(d) = app.store.load(&table_id) else {
-        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "Table not found." }));
-    };
-    if let Some(exp) = body.get("expectedSeq").and_then(Value::as_u64) {
-        if exp != d.seq {
-            return json_resp(
-                StatusCode::CONFLICT,
-                json!({ "error": "The table moved on — refreshing.", "seq": d.seq }),
-            );
-        }
-    }
-    let Some(cur) = current_player(&d.state) else {
-        return json_resp(
-            StatusCode::CONFLICT,
-            json!({ "error": "There is no turn to take." }),
-        );
-    };
-    if cur.is_ai {
-        return json_resp(
-            StatusCode::CONFLICT,
-            json!({ "error": "The computer is playing. Wait for your seat." }),
-        );
-    }
-    if cur.sid != sess.sid {
-        return json_resp(StatusCode::CONFLICT, json!({ "error": "It is not your turn." }));
-    }
+    let expected_seq = body.get("expectedSeq").and_then(Value::as_u64);
     let action_val = body.get("action").unwrap_or(&body);
     let Ok(action) = serde_json::from_value::<Action>(action_val.clone()) else {
         return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "Malformed action." }));
     };
-    match app.do_action(&table_id, &cur.id, &action) {
-        Ok(_) => json_resp(
-            StatusCode::OK,
-            app.view_for(&table_id, Some(&sess.sid), admin)
-                .unwrap_or(json!({})),
-        ),
-        Err((status, err)) => json_resp(status, json!({ "error": err, "seq": d.seq })),
+    match app.do_player_action_atomic(&table_id, &sess.sid, admin, expected_seq, &action) {
+        Ok(view) => json_resp(StatusCode::OK, view),
+        Err((status, err_body)) => json_resp(status, err_body),
     }
 }
 
